@@ -1,0 +1,108 @@
+--- a/dev/benchmarks/decode_profile.mm
++++ b/dev/benchmarks/decode_profile.mm
+@@ -69,6 +69,11 @@
+ using benchmark::Routing;
+ using benchmark::routingOf;
+ using metal::BackendInstrumentation;
++
++// Temporary experiment: not linked into the serving engine.
++bool sequentialAB = false;
++unsigned callsAB = 0;
++int countAB = 0;
+ 
+ namespace {
+ 
+@@ -481,6 +486,7 @@
+              std::span<const uint32_t> prompt, const Answer &answer) {
+   EngineRequest request;
+   request.id = lane.id;
++  for (int i = 0; i < countAB; ++i) request.steering.append({i, 0.f, 0.01f});
+   request.prompt.assign(prompt.begin(), prompt.end());
+   request.maxNewTokens = answer.tokens;
+   lane.budget = answer.tokens;
+@@ -779,6 +785,8 @@
+       const uint32_t runtimeLanes = std::max(widths, model::ExecutionLimits::defaultLanes);
+       loadOptions.verifyRows = verifyRows;
+       loadOptions.lanes = runtimeLanes;
++      if (!std::getenv("RU_SVEC") || !std::getenv("VERBOSITY_SVEC")) throw std::invalid_argument("missing SVEC");
++      loadOptions.steeringVecPaths = {std::getenv("RU_SVEC"), std::getenv("VERBOSITY_SVEC")};
+       // The routed experts and the PLE table as splash serve's plan holds
+       // them, unless --expert-memory or --ple-memory says otherwise.
+       const auto &device = backend.capabilities();
+@@ -935,6 +943,55 @@
+       static_cast<void>(decodeCycle(backend, executor, std::span<Lane>(&lanes[0], 1)));
+       executor.end(lanes[0].id);
+ 
++      // Bench-only entry; run on the single caller thread. --cycles counts blocks.
++      if (widths != 1 || !stepRows || !model.steeringBank || model.findSteeringVector("ru") != 0 ||
++          model.findSteeringVector("verbosity") != 1)
++        throw std::invalid_argument("expected B1, fixed step rows, ru and verbosity");
++      using Clock = std::chrono::steady_clock;
++      const auto elapsed = [](auto from) { return std::chrono::duration<double, std::milli>(Clock::now()-from).count(); };
++      auto runArm = [&](char arm, int block, int slot) {
++        sequentialAB = arm == 'S';
++        callsAB = 0;
++        countAB = arm == 'Z' ? 0 : (arm == 'A' ? 1 : 2);
++        outputDigest = 0xcbf29ce484222325ULL;
++        answerCycles.clear();
++        Lane &lane = lanes[0];
++        lane.finished = false;
++        const auto start = Clock::now();
++        prefill(executor, lane, prompt, answer);
++        const auto pp = elapsed(start);
++        double first = 0;
++        std::vector<CycleTiming> timed;
++        timed.reserve(answer.tokens);
++        const auto *store = model.expertStore();
++        while (!lane.finished) {
++          const auto before = store ? store->readBytes() : 0;
++          auto t = decodeCycle(backend, executor, std::span<Lane>(&lane, 1));
++          if (timed.empty()) first = elapsed(start);
++          t.expertBytes = store ? store->readBytes() - before : 0;
++          if (!t.tokens || lane.answered > answer.tokens) throw std::runtime_error("invalid decode");
++          timed.push_back(t);
++        }
++        const double total = elapsed(start);
++        executor.end(lane.id);
++        if ((countAB == 2) != (callsAB > 0)) throw std::runtime_error("missing steering");
++        const auto peakAB = backend.memoryStats().peakAllocatedBytes;
++        if (peakAB > limit) throw std::runtime_error("budget exceeded");
++        std::printf("RUN,%d,%d,%c,%zu,%u,%zu,%.6f,%.6f,%.6f,%016llx,%llu,%u\n",
++                    block, slot, arm, prompt.size(), lane.answered, timed.size(), pp, first, total,
++                    static_cast<unsigned long long>(outputDigest), (unsigned long long)peakAB, callsAB);
++        for (auto t : timed)
++          std::printf("STEP,%llu,%llu,%.6f,%.6f,%llu,%llu\n", (unsigned long long)t.rows,
++                      (unsigned long long)t.tokens, t.wallSeconds*1000, t.gpuSeconds*1000,
++                      (unsigned long long)t.commands, (unsigned long long)t.expertBytes);
++        std::fflush(stdout);
++      };
++      // Each arm occupies each position once; each directed transition once per four blocks.
++      for (int b = -1; b < static_cast<int>(cycles); ++b) {
++        const char *order[] = {"ZAFS", "ASZF", "SFAZ", "FZSA"};
++        for (int j = 0; j < 4; ++j) runArm(order[b < 0 ? 0 : b % 4][j], b, j);
++      }
++      return 0;
+       // Prefill: fused timing first, then the attributed replay. Both cover
+       // every chunk of the prompt.
+       const double prefillBefore = executor.telemetry().totalPrefillGpuSeconds;
+--- a/runtime/ops/Steering.cpp
++++ b/runtime/ops/Steering.cpp
+@@ -7,6 +7,8 @@
+ #include <stdexcept>
+ #include <utility>
+ 
++extern bool sequentialAB;
++extern unsigned callsAB;
+ namespace splash::ops {
+ namespace {
+ 
+@@ -59,7 +61,8 @@
+ void Steering::addSequence(metal::CommandGraph &graph, metal::MetalBuffer activations,
+                            std::span<const Direction> directions, uint32_t rows, uint32_t hidden,
+                            bool fp32, std::optional<Lane> lane) {
+-  if (directions.size() < 2 || directions.size() > kSteeringDirections || hidden > kSteeringColumns) {
++  if (directions.size() >= 2) ++callsAB;
++  if (sequentialAB || directions.size() < 2 || directions.size() > kSteeringDirections || hidden > kSteeringColumns) {
+     for (const auto &op : directions) {
+       if (lane)
+         addLane(graph, activations, op.buffer, lane->layout, lane->index, rows, hidden,

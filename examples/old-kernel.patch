@@ -1,0 +1,61 @@
+--- a/runtime/metal/kernels/shared/steering.metal
++++ b/runtime/metal/kernels/shared/steering.metal
+@@ -120,44 +120,6 @@
+                 p.hidden, p.proj_scale, p.add_scale, tid, simd_lane, simd_id, threads);
+ }
+ 
+-// Qwen4-35B: each thread owns a fixed subset of the 2048 columns for the
+-// entire stack. Only the reduction crosses threads. Preserve the dtype of
+-// each intermediate and the same summation order as steer_one_row.
+-template <uint threads, typename T>
+-inline void steer_private(device T *x, device const bfloat *thread *directions,
+-                          constant SteeringSequenceParams &p, threadgroup float *dots,
+-                          uint tid, uint lane, uint simd) {
+-  constexpr uint cols = 2048u / threads;
+-  T values[cols];
+-  for (uint j = 0; j < cols; ++j) values[j] = x[tid + j * threads];
+-  for (uint i = 0; i < p.count; ++i) {
+-    device const bfloat *dir = directions[i];
+-    const float proj = p.proj[i];
+-    float dot = 0.f;
+-    if (proj != 0.f) {
+-      float part = 0.f;
+-      for (uint j = 0; j < cols; ++j) part += float(values[j]) * float(dir[tid + j * threads]);
+-      const float warp = simd_sum(part);
+-      // Do not reuse dots until the previous broadcast has been consumed.
+-      if (i) threadgroup_barrier(mem_flags::mem_threadgroup);
+-      if (!lane) dots[simd] = warp;
+-      threadgroup_barrier(mem_flags::mem_threadgroup);
+-      if (!tid) {
+-        float sum = 0.f;
+-        for (uint w = 0; w < threads / 32u; ++w) sum += dots[w];
+-        dots[0] = sum;
+-      }
+-      threadgroup_barrier(mem_flags::mem_threadgroup);
+-      dot = dots[0];
+-    }
+-    for (uint j = 0; j < cols; ++j) {
+-      const float u = float(dir[tid + j * threads]);
+-      values[j] = T(float(values[j]) - proj * dot * u + p.add[i] * u);
+-    }
+-  }
+-  for (uint j = 0; j < cols; ++j) x[tid + j * threads] = values[j];
+-}
+-
+ template <typename T>
+ kernel void steer_sequence(device T *activations [[buffer(0)]],
+                            device const bfloat *d0 [[buffer(1)]],
+@@ -189,13 +151,6 @@
+   threadgroup T values[kSteeringColumns];
+   threadgroup float dots[16];
+   device T *x = activations + row * p.hidden;
+-  if (p.hidden == 2048u) {
+-    if (threads == 512u)
+-      steer_private<512u>(x, directions, p, dots, tid, lane, simd);
+-    else
+-      steer_private<128u>(x, directions, p, dots, tid, lane, simd);
+-    return;
+-  }
+   // An additive tail needs no second reduction. Keep the rounded intermediate
+   // in registers rather than staging a whole row in threadgroup memory.
+   if (p.count == 2 && p.proj[1] == 0.0f) {

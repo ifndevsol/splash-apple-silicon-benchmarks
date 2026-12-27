@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "Please cite this project and link to its repository."
+title: "Splash on Apple Silicon: M5 Pro benchmarks"
+type: software
+authors:
+  - name: "ifndevsol"
+    website: "https://github.com/ifndevsol"
+repository-code: "https://github.com/ifndevsol/splash-apple-silicon-benchmarks"
+license: Apache-2.0

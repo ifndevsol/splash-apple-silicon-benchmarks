@@ -1,0 +1,14 @@
+Splash on Apple Silicon: M5 Pro benchmarks
+https://github.com/ifndevsol/splash-apple-silicon-benchmarks
+Copyright 2026 ifndevsol (original contributions only).
+
+Benchmark code and Metal examples: Apache License 2.0.
+Reports (README*.md, STEERING*.md and REPRODUCE.md) and data/ are licensed under
+Creative Commons Attribution 4.0 International. Credit ifndevsol, identify
+this project and source URL, link https://creativecommons.org/licenses/by/4.0/
+and indicate changes when sharing. See LICENSE-CC-BY-4.0.
+Measurements concern Splash (https://github.com/incoai/splash).
+Patches adapt work by Splash contributors and liuzl (Apache License 2.0):
+https://github.com/liuzl/splash/commit/e4ee1998d049b170d5251182aa1b7a92605cee31
+Test vectors by Cudecnik (CC BY 4.0), not redistributed:
+https://huggingface.co/Cudecnik/Qwen4-35B-A3B-steering-matrix

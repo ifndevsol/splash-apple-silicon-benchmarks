@@ -1,0 +1,11 @@
+--- a/dev/benchmarks/steering_bench.mm
++++ b/dev/benchmarks/steering_bench.mm
+@@ -127,6 +127,8 @@
+         for (unsigned n : {2u, 3u, 4u, 8u}) for (auto mix : {"add", "mixed", "project"})
+           cases.push_back({fp32, rows, n, mix});
+       }
++      // Prespecified retest of the largest relative p99 excursion and controls.
++      std::erase_if(cases, [](const Shape &s) { return s.fp32 || s.rows != 16 || s.count > 2; });
+       std::shuffle(cases.begin(), cases.end(), std::mt19937(9001 + block));
+       std::puts("block,pair,pos,dtype,rows,mix,n,arm,stacks,dispatches,build_us,submit_us,gpu_us,wall_us,buffer_bytes,thermal");
+       for (auto s : cases) run(backend, s, block, pairs);

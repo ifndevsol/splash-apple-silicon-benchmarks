@@ -1,0 +1,22 @@
+{
+  "count": {
+    "prompt": "Continue listing integers in ascending order separated by commas through 2000, no commentary.\n1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,"
+  },
+  "text": {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Объясни начинающему разработчику на примерах, как выбрать размер кольцевого буфера для UART с DMA и как проверить, что нет потерь. Приведи подробный разбор с расчётами и примером псевдокода."
+      }
+    ],
+    "reasoning_effort": "none"
+  },
+  "common": {
+    "seed": 11,
+    "temperature": 0,
+    "max_tokens": 384,
+    "ignore_eos": true,
+    "stream": false,
+    "steering": {}
+  }
+}

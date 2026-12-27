@@ -1,0 +1,2572 @@
+diff --git a/Makefile b/Makefile
+index 0c395d4c..9f2efd8e 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,3 +1,4 @@
++# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ XCRUN := xcrun
+ CXX := $(XCRUN) -sdk macosx clang++
+ METAL := $(XCRUN) -sdk macosx metal
+@@ -271,6 +272,7 @@ ENGINE_CPP_SOURCES := \
+ 	runtime/ops/KvSlotFormat.cpp \
+ 	runtime/ops/RoPE.cpp \
+ 	runtime/ops/RowCopy.cpp \
++	runtime/ops/Steering.cpp \
+ 	runtime/ops/Sampling.cpp \
+ 	runtime/ops/StateCodec.cpp \
+ 	runtime/ops/Vision.cpp \
+@@ -345,6 +347,7 @@ ENGINE_CPP_SOURCES := \
+ 	runtime/model/DFlashDraft.cpp \
+ 	runtime/model/ModelFactory.cpp \
+ 	runtime/model/LoraAdapter.cpp \
++	runtime/model/SteeringSvec.cpp \
+ 	runtime/model/ModelSizing.cpp \
+ 	runtime/model/SlotFile.cpp \
+ 	runtime/model/KvCopyRead.cpp \
+diff --git a/dev/benchmarks/decode_profile.mm b/dev/benchmarks/decode_profile.mm
+index 8e80cea1..0f93c482 100644
+--- a/dev/benchmarks/decode_profile.mm
++++ b/dev/benchmarks/decode_profile.mm
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ // Per-kernel GPU time of the production executor: each dispatch of a prefill command and of the decode cycles of one to
+ // N lanes, replayed as a command of its own, beside the fused time of the same work.
+ //
+@@ -10,7 +11,10 @@
+ // --answer-tokens N, --thinking-budget N, --temperature T, --seed S    of every request
+ // --kv-format, --state-format, --activations, --weights, --expert-memory, --ple-memory,
+ // --ple-file-cache          as splash serve takes them
++// --max-memory SIZE, --max-context N   match the serving memory plan (integer bytes or K/M/G)
+ // --attribute off           the fused times alone
++// --host-log FILE           CPU and GPU timestamps of timed host steps, in uptime seconds (B2 and up to FILE.Bn)
++// --cycle-log FILE          timed cycles in order as CSV (B2 and up to FILE.Bn); no replay or refill
+ // --dispatch-list FILE      the attributed dispatches in order (index, pipeline, GPU microseconds), Bn's to FILE.Bn
+ // --census on               each pipeline's dispatches of --census-cycles N captured cycles as one command, back to
+ //                           back; it writes the lanes' states again, so give it one width a run
+@@ -524,6 +528,8 @@ void prefill(model::Runtime &executor, Lane &lane,
+   double wallSeconds = 0.0;
+   uint64_t commands = 0;
+   uint64_t tokens = 0;
++  uint64_t rows = 0;
++  uint64_t expertBytes = 0;
+ };
+ 
+ // Each answer's first two cycles, a lane's: its place among the active lanes,
+@@ -558,8 +564,9 @@ CycleTiming decodeCycle(metal::MetalBackend &backend,
+   auto results = executor.decode(plan, items);
+   if (results.size() != lanes.size())
+     throw std::runtime_error("decode width changed");
+-  uint64_t tokens = 0;
++  uint64_t tokens = 0, rows = 0;
+   for (size_t index = 0; index < lanes.size(); ++index) {
++    rows += results[index].draftedTokens + 1;
+     tokens += results[index].outputTokens.size();
+     for (const uint32_t token : results[index].outputTokens)
+       for (const uint64_t word : {uint64_t{index}, uint64_t{token}})
+@@ -578,7 +585,7 @@ CycleTiming decodeCycle(metal::MetalBackend &backend,
+   const auto finished = std::chrono::steady_clock::now();
+   return {executor.telemetry().lastDecodeGpuSeconds,
+           std::chrono::duration<double>(finished - started).count(),
+-          BackendInstrumentation::submittedCommands(backend) - submissionsBefore, tokens};
++          BackendInstrumentation::submittedCommands(backend) - submissionsBefore, tokens, rows};
+ }
+ 
+ } // namespace
+@@ -590,8 +597,8 @@ int main(int argc, char **argv) {
+         std::cerr << "usage: decode-profile METALLIB MODEL_ROOT "
+                      "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] "
+                      "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
+-                     "[--ple-memory auto|off|SIZE] [--ple-file-cache on|off|auto] "
+-                     "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--experts on|off] "
++                     "[--ple-memory auto|off|SIZE] [--ple-file-cache on|off|auto] [--max-memory SIZE] [--max-context N] "
++                     "[--host-log FILE] [--cycle-log FILE] [--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--experts on|off] "
+                      "[--widths N] "
+                      "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] "
+                      "[--prompt chat|counting|FILE[,FILE...]] [--chat-tokens FILE] "
+@@ -604,7 +611,8 @@ int main(int argc, char **argv) {
+       uint32_t promptTokens = 512;
+       uint32_t cycles = 4;
+       // The widest width profiled, B1 through it.
+-      uint32_t widths = 4;
++      uint32_t widths = 4, maxContext = 0;
++      uint64_t maxMemory = 0;
+       kv::Format format = kv::Format::Int8;
+       ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
+       std::vector<ops::ImageGrid> grids;
+@@ -612,7 +620,7 @@ int main(int argc, char **argv) {
+       model::ModelLoadOptions loadOptions;
+       tools::StreamedSettings streamed;
+       bool textOptions = false;
+-      std::string dispatchList;
++      std::string dispatchList, cycleLog, hostLog;
+       model::VerifyRows verifyRows = model::VerifyRows::Auto;
+       std::optional<uint32_t> stepRows;
+       // Rows a lane every step takes at every width (--lane-rows), in place
+@@ -655,6 +663,12 @@ int main(int argc, char **argv) {
+           if (value != "on" && value != "off")
+             throw std::invalid_argument(std::string(option) + " takes on or off");
+           *found->second = value == "on";
++        } else if (option == "--max-memory") {
++          maxMemory = tools::parseBytes(value);
++          if (!maxMemory)
++            throw std::invalid_argument("--max-memory takes a positive integer byte count with optional K, M or G");
++        } else if (option == "--max-context") {
++          maxContext = parseCount(value, 1, UINT32_MAX, option);
+         } else if (option == "--prompt-tokens") {
+           promptTokens = parseCount(value, 1, UINT32_MAX, option);
+         } else if (option == "--cycles") {
+@@ -706,6 +720,14 @@ int main(int argc, char **argv) {
+           int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
+         } else if (option == "--lane-rows") {
+           laneRows = parseCount(value, 1, model::ExecutionLimits::targetVerifyRows, option);
++        } else if (option == "--host-log") {
++          if (value.empty())
++            throw std::invalid_argument("--host-log needs a path");
++          hostLog = value;
++        } else if (option == "--cycle-log") {
++          if (value.empty())
++            throw std::invalid_argument("--cycle-log needs a path");
++          cycleLog = value;
+         } else if (option == "--dispatch-list") {
+           dispatchList = value;
+         } else if (option == "--images") {
+@@ -716,6 +738,8 @@ int main(int argc, char **argv) {
+       }
+       if (!grids.empty() && textOptions)
+         throw std::invalid_argument("--images takes no other option than --cycles");
++      if (!hostLog.empty() && (hostLog == cycleLog || hostLog == dispatchList))
++        throw std::invalid_argument("--host-log requires a separate path");
+       if (servingCheck && (!warmups || stepRows || laneRows))
+         throw std::invalid_argument("--serving-check takes --warmups on and forces its own steps");
+ 
+@@ -727,8 +751,10 @@ int main(int argc, char **argv) {
+         profileImages(backend, root, grids, cycles);
+         return 0;
+       }
++      if (maxContext && uint64_t{promptTokens} + answer.tokens > maxContext)
++        throw std::invalid_argument("prompt and answer budgets exceed --max-context");
+       // The model's record and its prompts, refused before Metal opens where they do not fit it.
+-      const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
++      const model::ModelDescriptor descriptor = model::servedFor(model::inspectModelRoot(root), maxContext);
+       if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format))
+         throw std::invalid_argument(*refusal);
+       std::vector<std::vector<uint32_t>> prompts =
+@@ -755,8 +781,14 @@ int main(int argc, char **argv) {
+       loadOptions.lanes = runtimeLanes;
+       // The routed experts and the PLE table as splash serve's plan holds
+       // them, unless --expert-memory or --ple-memory says otherwise.
+-      tools::planStreamedParts(backend, root, descriptor, operators, format, stateFormat, 0, streamed, loadOptions);
+-      model::LoadedModel model = tools::loadModel(backend, root, descriptor, loadOptions);
++      const auto &device = backend.capabilities();
++      // A configured cap must still leave the serving policy's working-set margin.
++      const uint64_t limit = maxMemory ? EngineMemoryPolicy::hardBudgetBytes(
++                                             device.recommendedMaxWorkingSetBytes, maxMemory, device.physicalMemoryBytes)
++                                       : device.recommendedMaxWorkingSetBytes;
++      tools::planStreamedParts(backend, root, descriptor, operators, format, stateFormat,
++                               maxMemory, streamed, loadOptions, maxContext);
++      model::LoadedModel model = tools::loadModel(backend, root, descriptor, loadOptions, maxMemory);
+       const uint32_t routesPerToken =
+           std::visit([](const auto &layout) { return layout.moeBlockShape().routesPerToken(); }, descriptor.target);
+ 
+@@ -777,7 +809,7 @@ int main(int argc, char **argv) {
+           std::max((pagesPerLane * kvLayout.blockPages() * widths + extentPages - 1) / extentPages * extentPages,
+                    model::ExecutionLimits::runwayPages(extentPages, runtimeLanes, kvLayout.blockPages()));
+       MemoryGovernor governor(
+-          backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
++          backend, limit, 1, 1,
+           queryHostMemory, 0);
+       // Every allocation through the governor is for a claim: the profile's
+       // are a start's, one Floor claim for its whole run.
+@@ -928,13 +960,51 @@ MemoryGovernor governor(
+         if (laneRows)
+           model::RuntimeInstrumentation::forceStepRows(executor, *laneRows * static_cast<uint32_t>(active.size()));
+         std::vector<CycleTiming> fused;
++        std::vector<std::vector<metal::HostStepTrace>> hostCycles;
+         static_cast<void>(model::RuntimeInstrumentation::takeStepChoices(executor));
+         answerCycles.clear();
+         outputDigest = 0xcbf29ce484222325ULL;
++        // The store counter includes read-ahead and is not physical disk traffic.
++        const auto *loggedStore = cycleLog.empty() ? nullptr : experts;
+         for (uint32_t cycle = 0; cycle < cycles; ++cycle) {
++          if (!hostLog.empty()) BackendInstrumentation::traceHostSteps(backend, true);
++          const uint64_t before = loggedStore ? loggedStore->readBytes() : 0;
+           fused.push_back(decodeCycle(backend, executor, active));
++          if (!hostLog.empty()) {
++            BackendInstrumentation::traceHostSteps(backend, false);
++            hostCycles.push_back(BackendInstrumentation::takeHostSteps(backend));
++          }
++          if (loggedStore)
++            fused.back().expertBytes = loggedStore->readBytes() - before;
+           refill(active);
+         }
++        // Do not put filesystem I/O on the timed path or sort before exporting.
++        if (!hostLog.empty()) {
++          std::ofstream out;
++          out.exceptions(std::ios::failbit | std::ios::badbit);
++          out.open(active.size() == 1 ? hostLog : hostLog + ".B" + std::to_string(active.size()));
++          out.precision(17);
++          out << "cycle,sequence,step,before_start,before_end,pickup,done,after_start,after_end,"
++                 "beside_start,beside_end,spin_start,spin_end\n";
++          for (size_t i = 0; i < hostCycles.size(); ++i)
++            for (const auto &s : hostCycles[i])
++              out << i + 1 << ',' << s.sequence << ',' << s.step << ',' << s.beforeStart << ',' << s.beforeEnd
++                  << ',' << s.pickup << ',' << s.done << ',' << s.afterStart << ',' << s.afterEnd
++                  << ',' << s.besideStart << ',' << s.besideEnd << ',' << s.spinStart << ',' << s.spinEnd << '\n';
++          out.close();
++        }
++        if (!cycleLog.empty()) {
++          std::ofstream out;
++          out.exceptions(std::ios::failbit | std::ios::badbit);
++          out.open(active.size() == 1 ? cycleLog : cycleLog + ".B" + std::to_string(active.size()));
++          out.precision(12);
++          out << "cycle,rows,tokens,commands,wall_ms,gpu_ms,expert_bytes\n";
++          uint32_t index = 0;
++          for (const auto &t : fused)
++            out << ++index << ',' << t.rows << ',' << t.tokens << ',' << t.commands << ','
++                << t.wallSeconds * 1e3 << ',' << t.gpuSeconds * 1e3 << ',' << t.expertBytes << '\n';
++          out.close();
++        }
+         // Attribute only the timed cycles. Replays, --experts and --census
+         // run more cycles and would inflate the per-cycle counts below.
+         const auto measured = experts ? experts->stats() : model::ExpertStoreStats{};
+@@ -1100,6 +1170,12 @@ MemoryGovernor governor(
+       }
+       for (uint32_t index = 0; index < widths; ++index)
+         executor.end(lanes[index].id);
++      if (maxMemory) {
++        const auto peak = backend.refreshMemoryStats().peakAllocatedBytes;
++        std::printf("Metal allocations: peak %llu bytes, limit %llu bytes\n",
++                    static_cast<unsigned long long>(peak), static_cast<unsigned long long>(limit));
++        if (peak > limit) throw std::runtime_error("Metal allocation peak exceeded --max-memory");
++      }
+       return 0;
+     } catch (const std::exception &error) {
+       std::cerr << "decode-profile: " << error.what() << '\n';
+diff --git a/dev/native.mk b/dev/native.mk
+index 54826806..1a013e15 100644
+--- a/dev/native.mk
++++ b/dev/native.mk
+@@ -1,3 +1,4 @@
++# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ # The native tests, benchmarks and tools, built in $T. Each is named once in a list and once with its inputs; how it
+ # compiles, and that a test runs, follows from the list.
+ T := $(BUILD)/engine-tests
+@@ -72,6 +73,7 @@ $(METAL_TEST_ENV) $T/gguf-moe-e512 $T/production-and-test.metallib chained-stres
+ $(METAL_TEST_ENV) $T/gguf-moe-sigmoid $T/production-and-test.metallib
+ $(METAL_TEST_ENV) $T/gguf-moe-biased $T/production-and-test.metallib
+ $(METAL_TEST_ENV) $T/expert-store $(LIB)
++$(METAL_TEST_ENV) $T/steering-svec $(LIB)
+ $(METAL_TEST_ENV) $T/kv-block-cache $(LIB)
+ $(METAL_TEST_ENV) $T/kv-history-stream $(LIB)
+ $(METAL_TEST_ENV) $T/qwen4-kernels $(LIB)
+@@ -129,7 +131,7 @@ endef
+ METAL_TEST_INPUTS := $(sort $(filter $(BUILD)/%,$(subst $(newline), ,$(METAL_TEST_RUNS)))) \
+ 	$(HOST_STEP_LIB) $T/host-step.metallib
+ # Benchmarks, tools and the tests of a real model, which no suite runs.
+-TOOLS := model-runtime-oracle vision-encoder draft-attention-sweep draft-selector-sweep graph-encode-benchmark \
++TOOLS := steering-bench model-runtime-oracle vision-encoder draft-attention-sweep draft-selector-sweep graph-encode-benchmark \
+ 	gguf-projection-benchmark gguf-moe-benchmark vision-tower-benchmark dense-linear-benchmark \
+ 	message-gate-benchmark weight-digests write-test-clip
+ 
+@@ -247,9 +249,12 @@ $T/gguf-moe-biased: ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INT
+ 	-DGGUF_MOE_TOP_K=8 -DGGUF_MOE_ROUTER=SigmoidNormalized -DGGUF_MOE_SHARED_SLICES=0 -DGGUF_MOE_SHARED_GATE=false \
+ 	-DGGUF_MOE_SELECTION_BIAS=true -DGGUF_MOE_ROUTED_SCALE=8.0f -DGGUF_MOE_GATE_SOFTCAP=4 -DGGUF_MOE_UP_SOFTCAP=25
+ $T/expert-store: dev/tests/engine/expert_store_test.mm $(LIB)
++$T/steering-svec: ENGINE_LINKFLAGS += -lz
++$T/steering-svec: dev/tests/engine/steering_svec_test.cpp $(LIB)
+ $T/kv-block-cache: dev/tests/engine/kv_block_cache_test.mm $(LIB)
+ $T/kv-history-stream: dev/tests/engine/kv_history_stream_test.mm $(LIB)
+ $T/qwen4-kernels: dev/tests/engine/qwen4_kernels_test.mm $(LIB)
++$T/steering-bench: dev/benchmarks/steering_bench.mm $(LIB)
+ $T/inkling2-target: dev/tests/engine/inkling2_target_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
+ $T/muse-glimmer-target: dev/tests/engine/muse_glimmer_target_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT) \
+ 	$(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
+diff --git a/dev/tools/LoadOptions.hpp b/dev/tools/LoadOptions.hpp
+index 6eec3e20..e93aefde 100644
+--- a/dev/tools/LoadOptions.hpp
++++ b/dev/tools/LoadOptions.hpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #pragma once
+ 
+ // The options with which the native tools that load a model (the runtime
+@@ -138,13 +139,13 @@ inline void guardHostMemory(metal::MetalBackend &backend) {
+   });
+ }
+ 
+-// Loads the model in `root` under guardHostMemory, refusing weights past the automatic memory budget of a start.
++// Reject weights over the start budget before allocating, including explicitly sized stores.
+ [[nodiscard]] inline model::LoadedModel loadModel(metal::MetalBackend &backend, const std::filesystem::path &root,
+                                                   const model::ModelDescriptor &descriptor,
+-                                                  const model::ModelLoadOptions &options) {
++                                                  const model::ModelLoadOptions &options, uint64_t maximumMemoryBytes = 0) {
+   const DeviceCapabilities &device = backend.capabilities();
+   const uint64_t bytes = weightBytes(root, descriptor, options);
+-  const uint64_t budget = engine::EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes, 0,
++  const uint64_t budget = engine::EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes, maximumMemoryBytes,
+                                                                      device.physicalMemoryBytes);
+   if (bytes > budget)
+     throw std::runtime_error("the weights need " + std::to_string(bytes / engine::kMiB) +
+@@ -166,7 +167,7 @@ inline void loadVision(const model::LoadedModel &model,
+ // splash serve's memory plan (auto, its default), as the plan sizes them
+ // (engine::planStreamedMemory): for a start of `options`' lanes on `backend`
+ // with `operators`' plans, KV of `kvFormat` and states of `stateFormat`, at
+-// the automatic context, without an SSD cache or the Neural Engine split,
++// the requested context (zero for automatic), without an SSD cache or the Neural Engine split,
+ // under --max-memory `maximumMemoryBytes`, zero for none, beside the parts
+ // `settings` loads whole (off) or streams through a SIZE, which `options`
+ // holds (takeLoadOption). A part the plan holds whole loads with the weights,
+@@ -178,7 +179,7 @@ inline void planStreamedParts(metal::MetalBackend &backend, const std::filesyste
+                               const model::ModelDescriptor &descriptor, const ops::ExecutionPlans &operators,
+                               kv::Format kvFormat, ops::GdnStateFormat stateFormat,
+                               uint64_t maximumMemoryBytes, const StreamedSettings &settings,
+-                              model::ModelLoadOptions &options) {
++                              model::ModelLoadOptions &options, uint32_t requestedContextTokens = 0) {
+   using Mode = engine::StreamedSetting::Mode;
+   if (settings.experts.mode != Mode::Auto && settings.table.mode != Mode::Auto)
+     return;
+@@ -198,7 +199,7 @@ inline void planStreamedParts(metal::MetalBackend &backend, const std::filesyste
+       (settings.table.mode != Mode::Auto || !files.weights.tableBytes))
+     return;
+   const engine::StreamedMemoryResult planned = engine::planStreamedMemory(
+-      engine::streamedMemoryInputs(config, files, backend.capabilities(), operators, 0, options.lanes));
++      engine::streamedMemoryInputs(config, files, backend.capabilities(), operators, requestedContextTokens, options.lanes));
+   if (!planned.plan)
+     throw std::runtime_error("the memory plan cannot hold " + descriptor.name + ": " + planned.error);
+   if (settings.experts.mode == Mode::Auto)
+diff --git a/dev/tools/check_kernel_memory.py b/dev/tools/check_kernel_memory.py
+index a1721d1a..36a7d027 100644
+--- a/dev/tools/check_kernel_memory.py
++++ b/dev/tools/check_kernel_memory.py
+@@ -1,4 +1,5 @@
+ #!/usr/bin/env python3
++# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ """Check that no kernel reads, without device coherence, memory that another
+ threadgroup of its dispatch writes.
+ 
+@@ -55,6 +56,12 @@ OWN: tuple[tuple[str, str, str], ...] = (
+         "streams",
+         "each thread rewrites its own elements",
+     ),
++    (
++        "steer_bf16_rows steer_f32_rows steer_bf16_lane_rows steer_f32_lane_rows "
++        "steer_bf16_sequence steer_f32_sequence",
++        "activations",
++        "one threadgroup owns a row or a row-stream pair; each thread rewrites only its own columns",
++    ),
+     ("hyper_connection_low", "low", "each thread rewrites its own element"),
+     (
+         "muse_glimmer_vision_rope",
+diff --git a/dev/tools/gguf_to_svec.py b/dev/tools/gguf_to_svec.py
+new file mode 100644
+index 00000000..cf648976
+--- /dev/null
++++ b/dev/tools/gguf_to_svec.py
+@@ -0,0 +1,282 @@
++#!/usr/bin/env python3
++# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
++"""Convert Cudecnik GGUF control vectors to SVEC0001 for Splash's --steering-vec.
++
++The source vectors are control vectors for Qwen4-35B-A3B by Cudecnik
++(CC BY 4.0, huggingface.co/Cudecnik/Qwen4-35B-A3B-steering-matrix). Per the
++upstream README they are NOT vendored in this repository: download them at
++run time (hf_hub_download with a pinned revision, checked against SHA256SUMS)
++and feed the path here.
++
++    python -m dev.tools.gguf_to_svec VECTOR.gguf OUTPUT.svec [--name NAME]
++                                     [--mask ffn|attn] [--hidden 2048]
++
++SVEC0001 layout, as runtime/model/SteeringSvec.cpp reads it:
++
++  header, 128 bytes little-endian (runtime/model/SteeringSvec.cpp, SvecHeader):
++    magic "SVEC0001" (8s), u32 version=1, u32 numLayers, u32 hiddenSize,
++    u32 rank, u32 dtype=1 (bf16), u32 flags, u64 ffnLayerMask, u64 attnLayerMask,
++    char name[64] (NUL-padded), u32 crc32, u32 reserved[3]
++  payload: for every set layer bit of the chosen mask, ascending, rank*hiddenSize
++    bf16 elements; all FFN-mask layers first, then all ATTN-mask layers
++  crc32: IEEE CRC-32 (zlib.crc32, polynomial 0xEDB88320) over the 128-byte header
++    with its crc field zeroed, then the payload
++
++The Cudecnik files carry one direction.<layer> tensor per layer (shape
++(hidden,), F32). This converter widens nothing: rank is 1 and F32 rounds to
++bf16 (round-to-nearest, ties-to-even) into the payload.
++"""
++
++from __future__ import annotations
++
++import argparse
++import math
++import re
++import struct
++import sys
++import zlib
++from pathlib import Path
++
++MAGIC = b"SVEC0001"
++VERSION = 1
++DTYPE_BF16 = 1
++HEADER = struct.Struct("<8sIIIIIIQQ64sIIII")
++assert HEADER.size == 128
++NAME_BYTES = 64
++CRC_OFFSET = 112  # magic(8)+6*u32(24)+2*u64(16)+name(64)
++
++# GGUF value types as the huggingface gguf package and current writers number them
++# (STRING=8, ARRAY=9); tensor data types are GGML types (F32=0).
++_KV_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
++_KV_STRING, _KV_ARRAY = 8, 9
++
++
++class GGUFError(RuntimeError):
++    pass
++
++
++# Bound memory even if a model file is accidentally supplied instead of a vector.
++_MAX_FILE = 32 * 1024 * 1024
++_MAX_HIDDEN = 65536
++
++
++class _Reader:
++    def __init__(self, data):
++        self.data = data
++        self.pos = 0
++
++    def advance(self, size):
++        start = self.pos
++        if size > len(self.data) - start:
++            raise GGUFError(f"truncated GGUF at byte {start}")
++        self.pos += size
++        return start
++
++    def u32(self):
++        return struct.unpack_from("<I", self.data, self.advance(4))[0]
++
++    def u64(self):
++        return struct.unpack_from("<Q", self.data, self.advance(8))[0]
++
++    def string(self, limit):
++        size = self.u64()
++        if size > limit:
++            raise GGUFError("GGUF name too long")
++        start = self.advance(size)
++        try:
++            return self.data[start : self.pos].decode("utf-8")
++        except UnicodeDecodeError as exc:
++            raise GGUFError("invalid UTF-8 in GGUF name") from exc
++
++    def skip_value(self, kind):
++        count = 1
++        if kind == _KV_ARRAY:
++            kind = self.u32()
++            count = self.u64()
++        if kind in _KV_SIZES:
++            self.advance(count * _KV_SIZES[kind])
++        elif kind == _KV_STRING:
++            for _ in range(count):
++                self.advance(self.u64())
++        else:
++            raise GGUFError(f"unsupported GGUF value type {kind}")
++
++
++def read_vector_gguf(path: Path):
++    """Read little-endian GGUF v3 control vectors as {layer: (width, values)}."""
++    with path.open("rb") as source:
++        data = source.read(_MAX_FILE + 1)
++    if len(data) > _MAX_FILE:
++        raise GGUFError(f"{path}: control vector exceeds {_MAX_FILE} bytes")
++    reader = _Reader(data)
++    if data[:4] != b"GGUF":
++        raise GGUFError(f"{path}: not a GGUF file")
++    reader.advance(4)
++    if reader.u32() != 3:
++        raise GGUFError(f"{path}: expected GGUF version 3")
++    count, kv_count = reader.u64(), reader.u64()
++    if not 1 <= count <= 64 or kv_count > 65536:
++        raise GGUFError("invalid control vector tensor or metadata count")
++    alignment = 32
++    keys = set()
++    for _ in range(kv_count):
++        key = reader.string(65535)
++        if key in keys:
++            raise GGUFError(f"duplicate metadata key {key!r}")
++        keys.add(key)
++        kind = reader.u32()
++        if key == "general.alignment":
++            if kind != 4:
++                raise GGUFError("general.alignment must be UINT32")
++            alignment = reader.u32()
++            if not alignment or alignment & (alignment - 1):
++                raise GGUFError("general.alignment must be a power of two")
++        else:
++            reader.skip_value(kind)
++
++    offsets = {}
++    hidden = None
++    for _ in range(count):
++        name = reader.string(64)
++        match = re.fullmatch(r"direction\.([0-9]+)", name)
++        if not match:
++            raise GGUFError(f"unexpected tensor {name!r}")
++        index = int(match[1])
++        if index >= 64 or index in offsets:
++            raise GGUFError(f"invalid or duplicate layer {index}")
++        if reader.u32() != 1:
++            raise GGUFError(f"{name}: expected rank 1")
++        width = reader.u64()  # GGUF v3 dimensions are always uint64.
++        if not 1 <= width <= _MAX_HIDDEN or hidden not in (None, width):
++            raise GGUFError(f"{name}: invalid or inconsistent hidden size {width}")
++        hidden = width
++        if reader.u32() != 0:
++            raise GGUFError(f"{name}: expected F32")
++        offset = reader.u64()
++        if offset % alignment:
++            raise GGUFError(f"{name}: misaligned offset")
++        offsets[index] = offset
++
++    base = reader.pos + (-reader.pos % alignment)
++    out = {}
++    end = base
++    for index, offset in sorted(offsets.items(), key=lambda item: item[1]):
++        start = base + offset
++        if start < end:
++            raise GGUFError(f"overlapping direction.{index} data")
++        end = start + 4 * hidden
++        if end > len(data):
++            raise GGUFError(f"direction.{index} data runs past the file")
++        values = struct.unpack_from(f"<{hidden}f", data, start)
++        if not all(map(math.isfinite, values)):
++            raise GGUFError(f"direction.{index}: non-finite value")
++        out[index] = (hidden, values)
++    return out
++
++
++def f32_to_bf16(value: float) -> int:
++    if not math.isfinite(value):
++        raise GGUFError("non-finite direction value")
++    try:
++        (bits,) = struct.unpack("<I", struct.pack("<f", value))
++    except OverflowError as exc:
++        raise GGUFError("direction value exceeds F32 range") from exc
++    # Exactly halfway: increment only when the retained low bit is odd.
++    rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
++    if rounded & 0x7FFF >= 0x7F80:
++        raise GGUFError("direction value exceeds BF16 range")
++    return rounded
++
++
++def write_svec(
++    path: Path,
++    layers: dict[int, tuple[int, tuple[float, ...]]],
++    *,
++    name: str,
++    mask: str,
++    hidden: int,
++) -> None:
++    if not layers:
++        raise GGUFError("no direction tensors found")
++    if mask not in ("ffn", "attn"):
++        raise GGUFError("mask must be ffn or attn")
++    if not name.strip() or not name.isprintable() or len(name.encode()) >= NAME_BYTES:
++        raise GGUFError("name must contain 1-63 printable UTF-8 bytes")
++    if type(hidden) is not int or not 1 <= hidden <= _MAX_HIDDEN:
++        raise GGUFError(f"invalid hidden size {hidden}")
++    if any(type(i) is not int or not 0 <= i < 64 for i in layers):
++        raise GGUFError("layer index must be in 0..63")
++
++    payload = bytearray()
++    mask_value = 0
++    for index in sorted(layers):
++        width, values = layers[index]
++        if width != hidden or len(values) != hidden:
++            raise GGUFError(f"layer {index}: expected {hidden} values")
++        mask_value |= 1 << index
++        payload += struct.pack(f"<{hidden}H", *(f32_to_bf16(v) for v in values))
++
++    ffn_mask, attn_mask = (mask_value, 0) if mask == "ffn" else (0, mask_value)
++    header = bytearray(
++        HEADER.pack(
++            MAGIC,
++            VERSION,
++            max(layers) + 1,
++            hidden,
++            1,
++            DTYPE_BF16,
++            0,
++            ffn_mask,
++            attn_mask,
++            name.encode(),
++            0,
++            0,
++            0,
++            0,
++        )
++    )
++    crc = zlib.crc32(payload, zlib.crc32(header))
++    struct.pack_into("<I", header, CRC_OFFSET, crc)
++    path.write_bytes(header + payload)
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    parser.add_argument("vector", type=Path, help="the Cudecnik GGUF control vector")
++    parser.add_argument("output", type=Path, help="the .svec file to write")
++    parser.add_argument(
++        "--name", default=None, help="vector name (default: the file stem)"
++    )
++    parser.add_argument(
++        "--mask",
++        choices=("ffn", "attn"),
++        default="ffn",
++        help="which layer mask carries the directions (default: ffn, "
++        "the residual/hyper streams the Cudecnik README adds to)",
++    )
++    parser.add_argument(
++        "--hidden",
++        type=int,
++        default=2048,
++        help="model hidden size (Qwen4-35B-A3B: 2048)",
++    )
++    args = parser.parse_args()
++
++    try:
++        if args.output.exists() and args.output.samefile(args.vector):
++            raise GGUFError("input and output refer to the same file")
++        layers = read_vector_gguf(args.vector)
++        name = args.vector.stem if args.name is None else args.name
++        write_svec(args.output, layers, name=name, mask=args.mask, hidden=args.hidden)
++    except (GGUFError, OSError) as exc:
++        parser.error(str(exc))
++    indices = sorted(layers)
++    print(
++        f"{args.output}: {name} | layers {indices[0]}-{indices[-1]} ({len(indices)}) | "
++        f"hidden {args.hidden} | mask {args.mask} | {args.output.stat().st_size} bytes"
++    )
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/runtime/engine/Bootstrap.mm b/runtime/engine/Bootstrap.mm
+index c67f9f7e..837ce8d0 100644
+--- a/runtime/engine/Bootstrap.mm
++++ b/runtime/engine/Bootstrap.mm
+@@ -1,4 +1,6 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #include "engine/Bootstrap.hpp"
++#include "model/SteeringSvec.hpp"
+ #include "StderrLine.hpp"
+ 
+ #include <algorithm>
+@@ -409,7 +411,16 @@ RuntimeBootstrapReport reportForPlan(const EngineMemoryPlan &plan) {
+         resources->memoryGovernor().allocationAdmission()(
+             budget.sharedPrefillBytes + budget.sharedDecodeBytes, [&] {
+               try {
+-                modelRuntime = model::createRuntime(resources->modelContext());
++                auto context = resources->modelContext();
++                if (auto bank = context.model.steeringBank) {
++                  config.nativeLoop.findSteeringVector = [owner = resources.get()](std::string_view name) {
++                    return owner->findSteeringVector(name);
++                  };
++                  config.nativeLoop.steeringKey = [bank](uint32_t id, float proj, float add) {
++                    return bank->cacheKey(id, proj, add);
++                  };
++                }
++                modelRuntime = model::createRuntime(std::move(context));
+               } catch (const metal::MetalAllocationError &error) {
+                 refusal = error.what();
+                 throw;
+diff --git a/runtime/engine/Cache.cpp b/runtime/engine/Cache.cpp
+index 19e2c665..eabe3348 100644
+--- a/runtime/engine/Cache.cpp
++++ b/runtime/engine/Cache.cpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #include "engine/Cache.hpp"
+ 
+ #include "AwakeClock.hpp"
+@@ -269,7 +270,7 @@ void Cache::endRequest(uint64_t requestId) {
+ 
+ size_t Cache::extendMatch(std::vector<uint64_t> &blocks, std::span<const uint32_t> prompt,
+                           PromptIdentity identity) const {
+-  if (prompt.empty())
++  if (!identity.reusePrefix || prompt.empty())
+     return 0;
+   // Leave one real input token to regenerate request-specific anchor logits.
+   const size_t maximumBlocks = (prompt.size() - 1) / KvCache::pageTokens;
+diff --git a/runtime/engine/Cache.hpp b/runtime/engine/Cache.hpp
+index 4f2d38db..c70c4e04 100644
+--- a/runtime/engine/Cache.hpp
++++ b/runtime/engine/Cache.hpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #pragma once
+ 
+ #include "AwakeClock.hpp"
+@@ -33,6 +34,7 @@ namespace splash::engine {
+ struct PromptIdentity final {
+   std::span<const ImageSpan> images;
+   CacheSalt salt;
++  bool reusePrefix = true;  // Lookup policy only, not part of the block key.
+ };
+ 
+ struct CacheLookup final {
+diff --git a/runtime/engine/Engine.cpp b/runtime/engine/Engine.cpp
+index c8aa694d..58336a4b 100644
+--- a/runtime/engine/Engine.cpp
++++ b/runtime/engine/Engine.cpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #include "engine/Engine.hpp"
+ #include "AwakeClock.hpp"
+ #include "Supervision.hpp"
+@@ -801,7 +802,9 @@ bool Engine::keepsCheckpoint(const Request &active, Request::StateBoundary bound
+ 
+ uint32_t Engine::sharedPrefillBoundary(const Request &left,
+                                        const Request &right) {
+-  if (left.request.cacheSalt != right.request.cacheSalt)
++  // A restored prefix can shift the logits used for scoring.
++  if (!left.request.scoreTokens.empty() || !right.request.scoreTokens.empty() ||
++      left.request.cacheSalt != right.request.cacheSalt)
+     return 0;
+   const auto a = std::span<const uint32_t>(left.exactTokens).first(left.promptTokens);
+   const auto b = std::span<const uint32_t>(right.exactTokens).first(right.promptTokens);
+diff --git a/runtime/engine/EngineAllocate.hpp b/runtime/engine/EngineAllocate.hpp
+index 3ac1df1e..5b009272 100644
+--- a/runtime/engine/EngineAllocate.hpp
++++ b/runtime/engine/EngineAllocate.hpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #pragma once
+ 
+ // The engine's allocation template and its helpers; only Engine.cpp and EngineMemory.cpp include this.
+@@ -22,7 +23,7 @@ struct StateBuffers final {
+ };
+ 
+ inline PromptIdentity promptIdentity(const EngineRequest &request) noexcept {
+-  return {request.images, request.cacheSalt};
++  return {request.images, request.cacheSalt, request.scoreTokens.empty()};
+ }
+ 
+ // KV pages on their way back count as a refusal for memory too: the ledger decides whether the claim waits.
+diff --git a/runtime/engine/NativeArguments.cpp b/runtime/engine/NativeArguments.cpp
+index 080010fe..b3f6160e 100644
+--- a/runtime/engine/NativeArguments.cpp
++++ b/runtime/engine/NativeArguments.cpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #include "engine/NativeArguments.hpp"
+ #include "Supervision.hpp"
+ 
+@@ -213,6 +214,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
+       relaunchContext = value;
+     } else if (option == "--loop-adapter") {
+       loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
++    } else if (option == "--steering-vec") {
++      if (value.empty())
++        throw UsageError("--steering-vec requires a file path");
++      resources.steeringVecPaths.emplace_back(value);
+     } else {
+       throw UsageError("unexpected argument " + std::string(option));
+     }
+diff --git a/runtime/engine/NativeRuntime.cpp b/runtime/engine/NativeRuntime.cpp
+index 677a2690..20e8e978 100644
+--- a/runtime/engine/NativeRuntime.cpp
++++ b/runtime/engine/NativeRuntime.cpp
+@@ -1,10 +1,15 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #include "engine/NativeRuntime.hpp"
+ #include "AwakeClock.hpp"
+ #include "StderrLine.hpp"
+ #include "metal/MetalBackend.hpp"
+ 
++
+ #include <algorithm>
++#include <bit>
++#include <charconv>
+ #include <chrono>
++#include <cmath>
+ #include <limits>
+ #include <stdexcept>
+ #include <type_traits>
+@@ -14,6 +19,34 @@
+ 
+ namespace splash::engine {
+ 
++// Wire v1: RS '1', then RS name US and two big-endian float bit patterns
++// in hex. Separators cannot occur in printable SVEC names. No locale parsing.
++template <class Accept>
++static bool readSteering(std::string_view text, float proj, float add, Accept accept) {
++  if (!text.starts_with('\x1e'))
++    return text.empty() ? proj == 0 && add == 0 : accept(text, proj, add);
++  if (!text.starts_with("\x1e" "1\x1e") || proj != 0 || add != 0) return false;
++  text.remove_prefix(3);
++  const auto scale = [](std::string_view field, float &value) {
++    uint32_t bits = 0;
++    const auto end = field.data() + field.size();
++    auto result = std::from_chars(field.data(), end, bits, 16);
++    value = std::bit_cast<float>(bits);
++    return result.ec == std::errc{} && result.ptr == end && std::isfinite(value);
++  };
++  for (unsigned count = 1; count <= 8; ++count) {
++    const auto sep = text.find('\x1f');
++    if (!sep || sep > 63 || text.size() < sep + 17 ||
++        !scale(text.substr(sep + 1, 8), proj) || !scale(text.substr(sep + 9, 8), add) ||
++        !accept(text.substr(0, sep), proj, add)) return false;
++    text.remove_prefix(sep + 17);
++    if (text.empty()) return count >= 2;
++    if (text.front() != '\x1e') return false;
++    text.remove_prefix(1);
++  }
++  return false;
++}
++
+ uint64_t systemUnixMicros() noexcept {
+   const auto now = std::chrono::system_clock::now().time_since_epoch();
+   return static_cast<uint64_t>(
+@@ -233,6 +266,33 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
+     engineRequest.flags = request.flags & kRequestFlagBits;
+     engineRequest.thinkingBudget = request.thinkingBudget;
+     engineRequest.cacheSalt = request.cacheSalt;
++    uint32_t seen = 0;
++    const auto resolve = [&](std::string_view name, float proj, float add) {
++      const auto id = config_.findSteeringVector ? config_.findSteeringVector(name) : -1;
++      if (id < 0 || id >= 8 || (seen & (1u << id)) || !config_.steeringKey ||
++          !std::isfinite(proj) || !std::isfinite(add)) return false;
++      seen |= 1u << id;
++      engineRequest.steering.append({id, proj, add});
++      return true;
++    };
++    if (!readSteering(request.steeringVectorName, request.steeringProjScale,
++                      request.steeringAddScale, resolve)) {
++      requestError(request.requestId, "invalid_request", "invalid, duplicate or unknown steering vector");
++      return true;
++    }
++    // Preserve single-vector keys. Ordered transforms need order-sensitive salts.
++    uint64_t lo = 0, hi = 0;
++    for (const auto &op : engineRequest.steering.operations()) {
++      const auto key = config_.steeringKey(op.vectorId, op.projScale, op.addScale);
++      lo = std::rotl(lo, 17) ^ key[0];
++      hi = std::rotl(hi, 31) ^ key[1];
++    }
++    engineRequest.cacheSalt.lo ^= lo;
++    engineRequest.cacheSalt.hi ^= hi;
++    if (config_.findSteeringVector)
++      logLine("steering request=", request.requestId, " active=", engineRequest.steering.operations().size(),
++              " selected_mask=", seen);
++
+     engineRequest.returnProgress =
+         request.flags & protocol::kReturnProgressFlag;
+     engineRequest.deadlineMilliseconds =
+diff --git a/runtime/engine/NativeRuntime.hpp b/runtime/engine/NativeRuntime.hpp
+index 9c7af5af..0f727481 100644
+--- a/runtime/engine/NativeRuntime.hpp
++++ b/runtime/engine/NativeRuntime.hpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #pragma once
+ 
+ #include "AwakeClock.hpp"
+@@ -8,12 +9,15 @@
+ #include <cstdint>
+ #include <exception>
+ #include <functional>
++#include <array>
+ #include <optional>
+ #include <span>
+ #include <string>
++#include <string_view>
+ #include <unordered_map>
+ #include <utility>
+ 
++
+ namespace splash::engine {
+ 
+ // Unix microseconds, the clock of a request's absolute deadline.
+@@ -28,6 +32,8 @@ struct NativeLoopConfig {
+   std::function<void(bool)> holdingRequests;
+   std::function<uint64_t()> unixMicros = systemUnixMicros;
+   std::function<double()> monotonicMilliseconds = awakeMilliseconds;
++  std::function<int32_t(std::string_view)> findSteeringVector;
++  std::function<std::array<uint64_t, 2>(uint32_t, float, float)> steeringKey;
+ };
+ 
+ // The Engine's failure boundary: an exception is one EngineUnhealthy event and closes the connection.
+diff --git a/runtime/engine/Protocol.cpp b/runtime/engine/Protocol.cpp
+index a0086091..91ef0e71 100644
+--- a/runtime/engine/Protocol.cpp
++++ b/runtime/engine/Protocol.cpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #include "engine/Protocol.hpp"
+ #include "Checked.hpp"
+ 
+@@ -222,6 +223,14 @@ public:
+     return true;
+   }
+ 
++  bool text(uint32_t count, std::string &value) {
++    if (count > remaining())
++      return false;
++    value.assign(reinterpret_cast<const char *>(bytes_.data() + offset_), count);
++    offset_ += count;
++    return true;
++  }
++
+   [[nodiscard]] size_t remaining() const { return bytes_.size() - offset_; }
+ 
+ private:
+@@ -273,6 +282,15 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
+                    "absolute and remaining deadlines must be non-zero");
+   }
+   const bool scoring = !request.scoreTokens.empty();
++  if (!std::isfinite(request.steeringProjScale) ||
++      !std::isfinite(request.steeringAddScale)) {
++    return invalid(IssueCode::InvalidSampling,
++                   "steering scales must be finite");
++  }
++  if (request.steeringVectorName.size() > 650) {
++    return invalid(IssueCode::LimitExceeded,
++                   "steering vector name exceeds its limit");
++  }
+   if (scoring) {
+     if (request.logicalMaxOutputTokens != 0) {
+       return invalid(IssueCode::InvalidCount,
+@@ -753,6 +771,7 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
+   uint32_t scoreCount = 0;
+   uint32_t thinkingEndCount = 0;
+   uint32_t thinkingStartCount = 0;
++  uint32_t steeringNameBytes = 0;
+   ThinkingBudget thinking;
+   if (!reader.u64(request.requestId) || !reader.u8(priority) ||
+       !reader.u8(constraint) ||
+@@ -774,7 +793,10 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
+       !reader.u32(thinkingEndCount) || !reader.u32(thinking.alsoEnds) ||
+       !reader.u32(request.headTokens) ||
+       !reader.u32(thinkingStartCount) || !reader.u32(request.callOpening.tag) ||
+-      !std::ranges::all_of(request.callOpening.mark, [&](uint32_t &token) { return reader.u32(token); })) {
++      !std::ranges::all_of(request.callOpening.mark, [&](uint32_t &token) { return reader.u32(token); }) ||
++      !reader.u32(steeringNameBytes) ||
++      !reader.f32(request.steeringProjScale) ||
++      !reader.f32(request.steeringAddScale)) {
+     return failure<ClientMessage>(
+         makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
+                   0, "request fixed payload is truncated"));
+@@ -811,6 +833,11 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
+         requestIssue(IssueCode::LimitExceeded, request.requestId,
+                      "image span count exceeds its limit"));
+   }
++  if (steeringNameBytes > 650) {
++    return failure<ClientMessage>(
++        requestIssue(IssueCode::LimitExceeded, request.requestId,
++                     "steering vector name exceeds its limit"));
++  }
+   if (!reader.words(promptCount, request.promptTokens)) {
+     return failure<ClientMessage>(
+         requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
+@@ -833,10 +860,11 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
+   const uint64_t wordBytes =
+       (uint64_t{scoreCount} + thinkingEndCount + thinkingStartCount + (spanFrames ? imageSpanCount : 0)) *
+       sizeof(uint32_t);
+-  if (reader.remaining() != wordBytes ||
++  if (reader.remaining() != wordBytes + steeringNameBytes ||
+       !reader.words(scoreCount, request.scoreTokens) ||
+       !reader.words(thinkingEndCount, thinking.end) ||
+-      !reader.words(thinkingStartCount, thinking.start)) {
++      !reader.words(thinkingStartCount, thinking.start) ||
++      !reader.text(steeringNameBytes, request.steeringVectorName)) {
+     return failure<ClientMessage>(requestIssue(
+         IssueCode::InvalidPayloadLength, request.requestId,
+         spanFrames ? "score, thinking or image span frame count payload does not match its counts"
+diff --git a/runtime/engine/Protocol.hpp b/runtime/engine/Protocol.hpp
+index eaefd06a..0a456ea4 100644
+--- a/runtime/engine/Protocol.hpp
++++ b/runtime/engine/Protocol.hpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #pragma once
+ 
+ #include "engine/Types.hpp"
+@@ -141,12 +142,15 @@ validateLimits(const ProtocolLimits &limits);
+ //  114 u32 headTokens
+ //  118 u32 thinking start token count, zero without a self-opening budget
+ //  122 callOpening: u32 tag, 4 u32 mark
++//  142 u32 steering vector name byte count, zero without steering
++//  146 f32 steeringProjScale
++//  150 f32 steeringAddScale
+ // then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
+ // height and width in patches, content height and width in pixels, u64 digest
+ // low and high halves), the score tokens, the thinking end tokens, the
+-// thinking start tokens and, with kSpanFramesFlag, a u32 frame count for each
++// thinking start tokens, steering name bytes and, with kSpanFramesFlag, a u32 frame count for each
+ // image span, which holds one frame without it.
+-inline constexpr uint64_t kRequestFixedBytes = 142;
++inline constexpr uint64_t kRequestFixedBytes = 154;
+ inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
+ // An end holds at least one token. Only a model that opens its thinking itself has a start.
+ inline constexpr uint32_t kMaximumThinkingEndTokens = 64;
+@@ -189,6 +193,10 @@ struct RequestFrame {
+   engine::CacheSalt cacheSalt;
+   // Only where a budget caps the thinking; never on a score request.
+   std::optional<ThinkingBudget> thinkingBudget;
++  // Optional runtime activation steering vector name and scales.
++  std::string steeringVectorName;
++  float steeringProjScale = 0.0F;
++  float steeringAddScale = 0.0F;
+ 
+   bool operator==(const RequestFrame &) const = default;
+ };
+diff --git a/runtime/engine/RuntimeResources.hpp b/runtime/engine/RuntimeResources.hpp
+index 62e6e7d4..26223b3e 100644
+--- a/runtime/engine/RuntimeResources.hpp
++++ b/runtime/engine/RuntimeResources.hpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #pragma once
+ 
+ #include "ops/Vision.hpp"
+@@ -144,6 +145,8 @@ struct RuntimeResourcesConfig {
+   // Reads the current pressure level; Normal without it.
+   std::function<MemoryPressure()> memoryPressure;
+   std::function<bool()> cancelled;
++  // Optional SVEC0001 steering vector file paths (--steering-vec).
++  std::vector<std::string> steeringVecPaths;
+ };
+ 
+ // The model of a start as its files give it, before any weight loads.
+@@ -252,6 +255,9 @@ public:
+   [[nodiscard]] std::optional<model::KvHistoryStreamStats> kvHistoryStreamStats() const;
+ 
+   [[nodiscard]] model::RuntimeContext modelContext();
++  [[nodiscard]] int32_t findSteeringVector(std::string_view name) const noexcept {
++    return model_.findSteeringVector(name);
++  }
+   [[nodiscard]] ReleasableMemory &releasableMemory() noexcept { return releasableMemory_; }
+   [[nodiscard]] ActualMemoryReport
+   actualMemoryReport(const model::ModelMemoryActual &modelMemory) const;
+diff --git a/runtime/engine/RuntimeResources.mm b/runtime/engine/RuntimeResources.mm
+index ec9e1e9f..4926625f 100644
+--- a/runtime/engine/RuntimeResources.mm
++++ b/runtime/engine/RuntimeResources.mm
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #include "engine/RuntimeResources.hpp"
+ #include "AwakeClock.hpp"
+ #include "Checked.hpp"
+@@ -974,7 +975,8 @@ throw planRefusal(planned, config.maximumMemoryBytes, inputs.hardBudgetBytes, fi
+                                .readers = readers,
+                                .weights = config.weights,
+                                .verifyRows = config.verifyRows,
+-                               .lanes = config.lanes});
++                               .lanes = config.lanes,
++                               .steeringVecPaths = config.steeringVecPaths});
+     requireLoadedModel(loaded);
+     const std::chrono::duration<double> loading = AwakeClock::now() - started;
+     logLine("Weights loaded in ", std::fixed, std::setprecision(2), loading.count(), " s.");
+diff --git a/runtime/engine/Types.hpp b/runtime/engine/Types.hpp
+index cd23d934..9c904cda 100644
+--- a/runtime/engine/Types.hpp
++++ b/runtime/engine/Types.hpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #pragma once
+ 
+ #include "model/Model.hpp"
+@@ -88,11 +89,13 @@ struct EngineRequest final {
+   // Set only where a budget caps the thinking.
+   std::optional<ThinkingBudget> thinkingBudget;
+   CacheSalt cacheSalt;
++  SteeringSpec steering{};
+ 
+   [[nodiscard]] ModelRequest modelView() const noexcept {
+     return {id,           prompt,   images,     imagePixels,
+             maxNewTokens, sampling, constraint, scoreTokens,
+-            flags,        thinkingBudget ? &*thinkingBudget : nullptr};
++            flags,        thinkingBudget ? &*thinkingBudget : nullptr,
++            0,            steering};
+   }
+ };
+ 
+diff --git a/runtime/metal/BackendInstrumentation.hpp b/runtime/metal/BackendInstrumentation.hpp
+index 490c4a7b..4deae95e 100644
+--- a/runtime/metal/BackendInstrumentation.hpp
++++ b/runtime/metal/BackendInstrumentation.hpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #pragma once
+ 
+ #include "metal/MetalBackend.hpp"
+@@ -11,6 +12,14 @@
+ 
+ namespace splash::metal {
+ 
++// Absolute AwakeClock seconds. Adjacent steps can share a buffer. Optional
++// beside (parallel GPU work) and spin (keep-awake) buffers are zero when absent.
++struct HostStepTrace {
++  uint64_t sequence, step;
++  double beforeStart, beforeEnd, pickup, done, afterStart, afterEnd;
++  double besideStart, besideEnd, spinStart, spinEnd;
++};
++
+ struct DispatchTiming {
+   std::string pipelineName;
+   double gpuSeconds = 0.0;
+@@ -45,6 +54,9 @@ public:
+   [[nodiscard]] static bool hasFunction(const MetalBackend &backend, std::string_view name);
+   // One, and one more per buffer its event steps add; the queue holds 512.
+   [[nodiscard]] static uint64_t lastCommandBuffers(const MetalBackend &backend);
++  // Enable only between submissions. Captures normal buffers, without replay or splitting dispatches.
++  static void traceHostSteps(MetalBackend &backend, bool enabled);
++  [[nodiscard]] static std::vector<HostStepTrace> takeHostSteps(MetalBackend &backend);
+   // Runs every dispatch as its own command, synchronously; refuses event steps other than host steps.
+   static void setDispatchProfiling(MetalBackend &backend, bool enabled);
+   [[nodiscard]] static std::vector<DispatchTiming>
+diff --git a/runtime/metal/MetalBackend.mm b/runtime/metal/MetalBackend.mm
+index 1c3c4044..56cd96b1 100644
+--- a/runtime/metal/MetalBackend.mm
++++ b/runtime/metal/MetalBackend.mm
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #import "MetalBackend.hpp"
+ #include "AwakeClock.hpp"
+ #include "CommandWatchdog.hpp"
+@@ -421,6 +422,11 @@ void detach() noexcept {
+ };
+ 
+ struct BackendAsyncState {
++#ifdef SPLASH_BACKEND_INSTRUMENTATION
++    std::atomic<bool> traceSteps{false};
++    std::mutex traceMutex;
++    std::vector<HostStepTrace> stepTrace;
++#endif
+     explicit BackendAsyncState(double commandTimeoutSeconds)
+         : commandWatchdog(commandTimeoutSeconds) {}
+ 
+@@ -607,6 +613,9 @@ void checkCommandHealth() {
+         std::optional<uint32_t> release;
+         // The last buffer of an earlier step's beside dispatches, if any.
+         __weak id<MTLCommandBuffer> besideBefore = nil;
++#ifdef SPLASH_BACKEND_INSTRUMENTATION
++        __weak id<MTLCommandBuffer> beside = nil, spin = nil;
++#endif
+     };
+     __strong id<MTLSharedEvent> readyEvent = nil;
+     // The last buffer of beside dispatches handed on; the encoder's alone.
+@@ -693,6 +702,15 @@ void report() {
+         reported = true;
+         for (const Step &step : steps) {
+             id<MTLCommandBuffer> before = step.before, after = step.after;
++#ifdef SPLASH_BACKEND_INSTRUMENTATION
++            if (step.done && before && after && backend->traceSteps.load(std::memory_order_relaxed)) {
++                id<MTLCommandBuffer> beside = step.beside, spin = step.spin;
++                std::lock_guard traceLock(backend->traceMutex);
++                backend->stepTrace.push_back({sequence, step.ready, before.GPUStartTime, before.GPUEndTime,
++                                              step.pickup, step.done, after.GPUStartTime, after.GPUEndTime,
++                                              beside.GPUStartTime, beside.GPUEndTime, spin.GPUStartTime, spin.GPUEndTime});
++            }
++#endif
+             if (!step.done || !before || !after || !step.timed) continue;
+             HostStepTiming timing;
+             timing.reachedSeconds = before.GPUEndTime;
+@@ -1621,6 +1639,12 @@ throw MetalBackendError(
+         if (!made.next) failEncoding("unable to create Metal command buffer");
+         steps->steps.push_back(
+             {ready, step.work, step.timed, step.then, command, made.next, 0.0, 0.0, released, steps->lastBeside});
++#ifdef SPLASH_BACKEND_INSTRUMENTATION
++        if (asyncState->traceSteps.load(std::memory_order_relaxed)) {
++            steps->steps.back().beside = made.beside;
++            steps->steps.back().spin = made.awake;
++        }
++#endif
+         if (made.beside) steps->lastBeside = made.beside;
+         // Nothing may fail from here to the commit: `leading` holds the buffers handed on.
+         leading.push_back(command);
+@@ -2685,6 +2709,16 @@ throw MetalAllocationError("unable to restore " + std::string(what) + ": " +
+ }
+ 
+ #ifdef SPLASH_BACKEND_INSTRUMENTATION
++void BackendInstrumentation::traceHostSteps(MetalBackend &backend, bool enabled) {
++    backend.impl_->asyncState->traceSteps.store(enabled, std::memory_order_relaxed);
++}
++
++std::vector<HostStepTrace> BackendInstrumentation::takeHostSteps(MetalBackend &backend) {
++    auto &state = *backend.impl_->asyncState;
++    std::lock_guard lock(state.traceMutex);
++    return std::exchange(state.stepTrace, {});
++}
++
+ uint64_t BackendInstrumentation::submittedCommands(
+     const MetalBackend &backend) {
+     std::lock_guard lock(backend.impl_->asyncState->gateMutex);
+diff --git a/runtime/metal/abi/KernelABI.h b/runtime/metal/abi/KernelABI.h
+index 5486c03b..b8cb52ae 100644
+--- a/runtime/metal/abi/KernelABI.h
++++ b/runtime/metal/abi/KernelABI.h
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #pragma once
+ 
+ // Shader prelude. The ABI headers below also compile as host C++; their
+@@ -15,6 +16,7 @@
+ #include "metal/abi/RowCopy.h"
+ #include "metal/abi/StateCodec.h"
+ #include "metal/abi/Sampling.h"
++#include "metal/abi/Steering.h"
+ #include "metal/abi/VerifyTree.h"
+ #include "metal/abi/Vision.h"
+ #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+diff --git a/runtime/metal/abi/Steering.h b/runtime/metal/abi/Steering.h
+new file mode 100644
+index 00000000..efbcf8b1
+--- /dev/null
++++ b/runtime/metal/abi/Steering.h
+@@ -0,0 +1,45 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
++#pragma once
++
++// Parameter layout shared by host steering dispatch and steering.metal.
++#ifdef __METAL_VERSION__
++#include <metal_stdlib>
++#else
++#include <stdint.h>
++#endif
++
++// Applies additive and/or orthonormal projection steering to `rows` bf16 rows
++// of `hidden` values in place (ops::Steering).
++struct SteeringParams {
++  uint32_t rows;
++  uint32_t hidden;
++  float proj_scale;
++  float add_scale;
++};
++
++static_assert(sizeof(SteeringParams) == 16,
++              "Steering parameters are 16 bytes on both sides");
++
++// Same steering op over one decode lane's rows in SplashLaneRows (ops::Steering::addLane).
++struct SteeringLaneParams {
++  uint32_t lane;
++  uint32_t lane_cap;
++  uint32_t hidden;
++  float proj_scale;
++  float add_scale;
++  uint32_t streams;
++  uint32_t capacity;
++};
++
++static_assert(sizeof(SteeringLaneParams) == 28,
++              "Steering lane parameters are 28 bytes on both sides");
++
++enum : uint32_t { kSteeringDirections = 8, kSteeringColumns = 4096 };
++
++struct SteeringSequenceParams {
++  uint32_t rows, hidden, count;
++  uint32_t lane, streams, capacity; // streams == 0 for contiguous rows
++  float proj[kSteeringDirections];
++  float add[kSteeringDirections];
++};
++static_assert(sizeof(SteeringSequenceParams) == 88);
+diff --git a/runtime/metal/kernels/shared/steering.metal b/runtime/metal/kernels/shared/steering.metal
+new file mode 100644
+index 00000000..554173e4
+--- /dev/null
++++ b/runtime/metal/kernels/shared/steering.metal
+@@ -0,0 +1,217 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
++#include "metal/abi/KernelABI.h"
++
++
++// One threadgroup per row: optionally removes `proj_scale * dot(x, u) * u` and
++// adds `add_scale * u` in place on bf16 or fp32 activations (ops::Steering).
++template <uint threads, typename T, typename Row>
++inline void steer_one_row(Row x, device const bfloat *direction,
++                          threadgroup float *warp_dots,
++                          uint hidden, float proj_scale, float add_scale,
++                          uint tid, uint simd_lane, uint simd_id,
++                          device const bfloat *tail = nullptr, float tail_scale = 0.0f) {
++  float total_dot = 0.0f;
++  if (proj_scale != 0.0f) {
++    float partial = 0.0f;
++    for (uint col = tid; col < hidden; col += threads) {
++      partial += float(x[col]) * float(direction[col]);
++    }
++    const float warp_sum = simd_sum(partial);
++    if (simd_lane == 0u) {
++      warp_dots[simd_id] = warp_sum;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (tid == 0u) {
++      float acc = 0.0f;
++      for (uint w = 0u; w < threads / 32u; ++w) {
++        acc += warp_dots[w];
++      }
++      warp_dots[0] = acc;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    total_dot = warp_dots[0];
++  }
++
++  for (uint col = tid; col < hidden; col += threads) {
++    const float u = float(direction[col]);
++    const float v = float(x[col]) - proj_scale * total_dot * u + add_scale * u;
++    const T rounded = T(v);
++    x[col] = tail ? T(float(rounded) + tail_scale * float(tail[col])) : rounded;
++  }
++}
++
++// Host selects only these two threadgroup sizes. Keep both loop strides
++// compile-time constants and size the reduction for the larger group.
++template <typename T, typename Row>
++inline void steer_dispatch(Row x, device const bfloat *direction,
++                           threadgroup float *dots, uint hidden, float proj, float add,
++                           uint tid, uint lane, uint simd, uint threads) {
++  if (threads == 512u)
++    steer_one_row<512u, T>(x, direction, dots, hidden, proj, add, tid, lane, simd);
++  else if (threads == 128u)
++    steer_one_row<128u, T>(x, direction, dots, hidden, proj, add, tid, lane, simd);
++}
++
++kernel void steer_bf16_rows(device bfloat *activations [[buffer(0)]],
++                            device const bfloat *direction [[buffer(1)]],
++                            constant SteeringParams &p [[buffer(2)]],
++                            uint row [[threadgroup_position_in_grid]],
++                            uint tid [[thread_position_in_threadgroup]],
++                            uint simd_lane [[thread_index_in_simdgroup]],
++                            uint threads [[threads_per_threadgroup]],
++                            uint simd_id [[simdgroup_index_in_threadgroup]]) {
++  if (row >= p.rows)
++    return;
++  threadgroup float warp_dots[16];
++  steer_dispatch<bfloat>(activations + ulong(row) * p.hidden, direction, warp_dots,
++                p.hidden, p.proj_scale, p.add_scale, tid, simd_lane, simd_id, threads);
++}
++
++kernel void steer_f32_rows(device float *activations [[buffer(0)]],
++                           device const bfloat *direction [[buffer(1)]],
++                           constant SteeringParams &p [[buffer(2)]],
++                           uint row [[threadgroup_position_in_grid]],
++                           uint tid [[thread_position_in_threadgroup]],
++                           uint simd_lane [[thread_index_in_simdgroup]],
++                           uint threads [[threads_per_threadgroup]],
++                            uint simd_id [[simdgroup_index_in_threadgroup]]) {
++  if (row >= p.rows)
++    return;
++  threadgroup float warp_dots[16];
++  steer_dispatch<float>(activations + ulong(row) * p.hidden, direction, warp_dots,
++                p.hidden, p.proj_scale, p.add_scale, tid, simd_lane, simd_id, threads);
++}
++
++kernel void steer_bf16_lane_rows(device bfloat *activations [[buffer(0)]],
++                                 device const bfloat *direction [[buffer(1)]],
++                                 device const SplashLaneRows *lane_rows [[buffer(2)]],
++                                 constant SteeringLaneParams &p [[buffer(3)]],
++                                 uint row_in_stream [[threadgroup_position_in_grid]],
++                                 uint tid [[thread_position_in_threadgroup]],
++                                 uint simd_lane [[thread_index_in_simdgroup]],
++                                 uint threads [[threads_per_threadgroup]],
++                            uint simd_id [[simdgroup_index_in_threadgroup]]) {
++  const uint token = row_in_stream / p.streams;
++  const SplashLaneRows lr = lane_rows[p.lane];
++  if (token >= p.lane_cap || token >= lr.rows || lr.first >= p.capacity || token >= p.capacity - lr.first)
++    return;
++  threadgroup float warp_dots[16];
++  const ulong row = ulong(lr.first) * p.streams + row_in_stream;
++  steer_dispatch<bfloat>(activations + row * p.hidden, direction, warp_dots,
++                p.hidden, p.proj_scale, p.add_scale, tid, simd_lane, simd_id, threads);
++}
++
++kernel void steer_f32_lane_rows(device float *activations [[buffer(0)]],
++                                device const bfloat *direction [[buffer(1)]],
++                                device const SplashLaneRows *lane_rows [[buffer(2)]],
++                                constant SteeringLaneParams &p [[buffer(3)]],
++                                uint row_in_stream [[threadgroup_position_in_grid]],
++                                uint tid [[thread_position_in_threadgroup]],
++                                uint simd_lane [[thread_index_in_simdgroup]],
++                                uint threads [[threads_per_threadgroup]],
++                            uint simd_id [[simdgroup_index_in_threadgroup]]) {
++  const uint token = row_in_stream / p.streams;
++  const SplashLaneRows lr = lane_rows[p.lane];
++  if (token >= p.lane_cap || token >= lr.rows || lr.first >= p.capacity || token >= p.capacity - lr.first)
++    return;
++  threadgroup float warp_dots[16];
++  const ulong row = ulong(lr.first) * p.streams + row_in_stream;
++  steer_dispatch<float>(activations + row * p.hidden, direction, warp_dots,
++                p.hidden, p.proj_scale, p.add_scale, tid, simd_lane, simd_id, threads);
++}
++
++// Qwen4-35B: each thread owns a fixed subset of the 2048 columns for the
++// entire stack. Only the reduction crosses threads. Preserve the dtype of
++// each intermediate and the same summation order as steer_one_row.
++template <uint threads, typename T>
++inline void steer_private(device T *x, device const bfloat *thread *directions,
++                          constant SteeringSequenceParams &p, threadgroup float *dots,
++                          uint tid, uint lane, uint simd) {
++  constexpr uint cols = 2048u / threads;
++  T values[cols];
++  for (uint j = 0; j < cols; ++j) values[j] = x[tid + j * threads];
++  for (uint i = 0; i < p.count; ++i) {
++    device const bfloat *dir = directions[i];
++    const float proj = p.proj[i];
++    float dot = 0.f;
++    if (proj != 0.f) {
++      float part = 0.f;
++      for (uint j = 0; j < cols; ++j) part += float(values[j]) * float(dir[tid + j * threads]);
++      const float warp = simd_sum(part);
++      // Do not reuse dots until the previous broadcast has been consumed.
++      if (i) threadgroup_barrier(mem_flags::mem_threadgroup);
++      if (!lane) dots[simd] = warp;
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++      if (!tid) {
++        float sum = 0.f;
++        for (uint w = 0; w < threads / 32u; ++w) sum += dots[w];
++        dots[0] = sum;
++      }
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++      dot = dots[0];
++    }
++    for (uint j = 0; j < cols; ++j) {
++      const float u = float(dir[tid + j * threads]);
++      values[j] = T(float(values[j]) - proj * dot * u + p.add[i] * u);
++    }
++  }
++  for (uint j = 0; j < cols; ++j) x[tid + j * threads] = values[j];
++}
++
++template <typename T>
++kernel void steer_sequence(device T *activations [[buffer(0)]],
++                           device const bfloat *d0 [[buffer(1)]],
++                           device const bfloat *d1 [[buffer(2)]],
++                           device const bfloat *d2 [[buffer(3)]],
++                           device const bfloat *d3 [[buffer(4)]],
++                           device const bfloat *d4 [[buffer(5)]],
++                           device const bfloat *d5 [[buffer(6)]],
++                           device const bfloat *d6 [[buffer(7)]],
++                           device const bfloat *d7 [[buffer(8)]],
++                           device const SplashLaneRows *layout [[buffer(9)]],
++                           constant SteeringSequenceParams &p [[buffer(10)]],
++                           uint group [[threadgroup_position_in_grid]],
++                           uint tid [[thread_position_in_threadgroup]],
++                           uint lane [[thread_index_in_simdgroup]],
++                           uint threads [[threads_per_threadgroup]],
++                           uint simd [[simdgroup_index_in_threadgroup]]) {
++  if (group >= p.rows) return;
++  ulong row = group;
++  if (p.streams) {
++    const SplashLaneRows lr = layout[p.lane];
++    const uint token = group / p.streams;
++    if (token >= lr.rows || lr.first >= p.capacity || token >= p.capacity - lr.first) return;
++    row += ulong(lr.first) * p.streams;
++  }
++  // Each thread owns the same columns throughout. T rounds every update as
++  // in separate dispatches; only the shared reduction needs synchronization.
++  device const bfloat *directions[kSteeringDirections] = {d0, d1, d2, d3, d4, d5, d6, d7};
++  threadgroup T values[kSteeringColumns];
++  threadgroup float dots[16];
++  device T *x = activations + row * p.hidden;
++  if (p.hidden == 2048u) {
++    if (threads == 512u)
++      steer_private<512u>(x, directions, p, dots, tid, lane, simd);
++    else
++      steer_private<128u>(x, directions, p, dots, tid, lane, simd);
++    return;
++  }
++  // An additive tail needs no second reduction. Keep the rounded intermediate
++  // in registers rather than staging a whole row in threadgroup memory.
++  if (p.count == 2 && p.proj[1] == 0.0f) {
++    if (threads == 512u)
++      steer_one_row<512u, T>(x, d0, dots, p.hidden, p.proj[0], p.add[0], tid, lane, simd, d1, p.add[1]);
++    else
++      steer_one_row<128u, T>(x, d0, dots, p.hidden, p.proj[0], p.add[0], tid, lane, simd, d1, p.add[1]);
++    return;
++  }
++  for (uint col = tid; col < p.hidden; col += threads) values[col] = x[col];
++  for (uint i = 0; i < p.count; ++i) {
++    if (i) threadgroup_barrier(mem_flags::mem_threadgroup);
++    steer_dispatch<T>(values, directions[i], dots, p.hidden, p.proj[i], p.add[i], tid, lane, simd, threads);
++  }
++  for (uint col = tid; col < p.hidden; col += threads) x[col] = values[col];
++}
++
++template [[host_name("steer_bf16_sequence")]] kernel decltype(steer_sequence<bfloat>) steer_sequence<bfloat>;
++template [[host_name("steer_f32_sequence")]] kernel decltype(steer_sequence<float>) steer_sequence<float>;
+diff --git a/runtime/model/ExpertStore.cpp b/runtime/model/ExpertStore.cpp
+index 2c2591d4..4dfa1e5c 100644
+--- a/runtime/model/ExpertStore.cpp
++++ b/runtime/model/ExpertStore.cpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #include "model/ExpertStore.hpp"
+ #include "AwakeClock.hpp"
+ #include "Checked.hpp"
+@@ -5,6 +6,7 @@
+ 
+ #include "metal/abi/MoE.h"
+ #include "model/ExpertChunkLayout.hpp"
++#include "model/ExpertPrediction.hpp"
+ #include "model/GgufImageLayout.hpp"
+ #include "model/GgufPreparation.hpp"
+ #include "model/Model.hpp"
+@@ -337,7 +339,7 @@ struct ExpertStore::Impl {
+   }
+   void readPiece(const Group &group, const Piece &piece, bool cached = false) const;
+   void stage(uint32_t block, uint32_t capacity, ExpertStoreStats::Use &use, bool decode);
+-  std::span<const uint32_t> predictedExperts(uint32_t rows, const RoutedRows &routed);
++  void predictAhead(uint32_t index, uint32_t rows, const RoutedRows &routed, LoadUse loadUse);
+   void planAhead(uint32_t block, std::span<const uint32_t> experts, ExpertStoreStats::Use &use,
+                  uint64_t pieceBytes = kAheadPieceBytes);
+   void startAhead();
+@@ -686,8 +688,8 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
+   threadgroups[2] = 3;
+ }
+ 
+-// By summed routing weight, largest first.
+-std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t rows, const RoutedRows &routed) {
++// By summed routing weight, largest first. The next block owns these slots.
++void ExpertStore::Impl::predictAhead(uint32_t index, uint32_t rows, const RoutedRows &routed, LoadUse loadUse) {
+   const auto *selected = static_cast<const uint32_t *>(predictionRoutes.contents());
+   const auto *weights = static_cast<const float *>(predictionWeights.contents());
+   const uint32_t routes = shape.routesPerToken();
+@@ -706,10 +708,22 @@ std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t rows, con
+       sum += weights[at];
+     }
+   }
+-  std::ranges::stable_sort(predictionOrder, std::ranges::greater{},
+-                           [&](uint32_t expert) { return predictionSum[expert]; });
++  const auto &slots = blocks[index].slot;
++  uint32_t best = kNoSlot;
++  if (loadUse == LoadUse::Decode)
++    best = bestMissingExpert(predictionOrder, predictionSum, slots);
++  else
++    std::ranges::stable_sort(predictionOrder, std::ranges::greater{},
++                             [&](uint32_t expert) { return predictionSum[expert]; });
++  // Reset every touched sum before discarding resident and unselected experts.
+   for (const uint32_t expert : predictionOrder) predictionSum[expert] = -1;
+-  return predictionOrder;
++  if (loadUse == LoadUse::Decode) {
++    predictionOrder.clear();
++    if (best != kNoSlot) predictionOrder.push_back(best);
++  } else {
++    std::erase_if(predictionOrder, [&](uint32_t expert) { return slots[expert] != kNoSlot; });
++  }
++  planAhead(index, predictionOrder, counters.uses[static_cast<size_t>(loadUse)]);
+ }
+ 
+ void ExpertStore::Impl::planAhead(uint32_t index, std::span<const uint32_t> experts, ExpertStoreStats::Use &use,
+@@ -1104,16 +1118,7 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
+       return;
+     }
+     // A long chunk's next block is read by readBlockAhead.
+-    if (predicted) {
+-      std::vector<uint32_t> experts;
+-      for (const uint32_t expert : predictedExperts(rows, routed)) {
+-        if (blocks[index + 1].slot[expert] != kNoSlot) continue;
+-        experts.push_back(expert);
+-        // Further guesses compete with demand reads on decode.
+-        if (loadUse == LoadUse::Decode) break;
+-      }
+-      planAhead(index + 1, experts, use);
+-    }
++    if (predicted) predictAhead(index + 1, rows, routed, loadUse);
+   } catch (const std::exception &error) {
+     abandon();
+     failure = error.what();
+diff --git a/runtime/model/Model.hpp b/runtime/model/Model.hpp
+index 94f0b552..3d6f13b7 100644
+--- a/runtime/model/Model.hpp
++++ b/runtime/model/Model.hpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #pragma once
+ 
+ #include "metal/abi/ExecutionGeometry.h"
+@@ -146,6 +147,37 @@ struct ThinkingBudget final {
+   bool operator==(const ThinkingBudget &) const = default;
+ };
+ 
++// Per-request runtime activation steering parameters referencing a vector loaded
++// into LoadedModel::steeringBank.
++struct SteeringOp final {
++  int32_t vectorId = -1;
++  float projScale = 0.0F;
++  float addScale = 0.0F;
++
++  [[nodiscard]] bool active() const noexcept {
++    return vectorId >= 0 && (projScale != 0.0F || addScale != 0.0F);
++  }
++  bool operator==(const SteeringOp &) const = default;
++};
++
++class SteeringSpec final {
++ public:
++  SteeringSpec() = default;
++  SteeringSpec(int32_t id, float proj, float add) { append({id, proj, add}); }
++  void append(SteeringOp op) {
++    if (!op.active()) return;
++    if (count_ == ops_.size()) throw std::invalid_argument("too many steering operations");
++    ops_[count_++] = op;
++  }
++  [[nodiscard]] bool active() const noexcept { return count_ != 0; }
++  [[nodiscard]] std::span<const SteeringOp> operations() const noexcept { return {ops_.data(), count_}; }
++  bool operator==(const SteeringSpec &) const = default;
++
++ private:
++  std::array<SteeringOp, 8> ops_{};
++  uint32_t count_ = 0;
++};
++
+ // A view of what a model needs to activate a sequence; priority and deadline stay with the engine.
+ struct ModelRequest final {
+   uint64_t id = 0;
+@@ -162,6 +194,7 @@ struct ModelRequest final {
+   const ThinkingBudget *thinkingBudget = nullptr;
+   // Prompt tokens taken from a cached state. Every image whose pixels the request omits must end within them.
+   uint32_t restoredTokens = 0;
++  SteeringSpec steering{};
+ };
+ 
+ // An image, or a video's group of two frames, as the run of placeholder tokens it fills, one per merged patch group.
+diff --git a/runtime/model/ModelFactory.cpp b/runtime/model/ModelFactory.cpp
+index e107f687..62e032b4 100644
+--- a/runtime/model/ModelFactory.cpp
++++ b/runtime/model/ModelFactory.cpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #include "ModelFactory.hpp"
+ #include "model/DraftCheckpoint.hpp"
+ #include "model/ExpertStore.hpp"
+@@ -7,6 +8,7 @@
+ #include "model/QwenTargetLoader.hpp"
+ #include "model/SafetensorsTarget.hpp"
+ #include "model/SparseRowStore.hpp"
++#include "model/SteeringSvec.hpp"
+ #include "model/VisionLoader.hpp"
+ #include "StderrLine.hpp"
+ 
+@@ -21,6 +23,10 @@
+ 
+ namespace splash::model {
+ 
++int32_t LoadedModel::findSteeringVector(std::string_view name) const noexcept {
++  return steeringBank ? steeringBank->find(name) : -1;
++}
++
+ std::unique_ptr<VisionLoader> planVisionLoader(const std::filesystem::path &root, const ModelDescriptor &descriptor) {
+   if (!descriptor.hasVision()) return nullptr;
+   return std::make_unique<VisionLoader>(root / "vision", descriptor.visionSource, descriptor.vision);
+@@ -150,6 +156,14 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
+   if (result.descriptor.lora)
+     result.manifestFingerprintSha256 =
+         weightDigest(result.manifestFingerprintSha256 + " target " + result.targetManifestFingerprint());
++  if (!options.steeringVecPaths.empty()) {
++    const auto geometry = targetGeometry(result);
++    auto bank = std::make_shared<SteeringBank>();
++    for (const std::string &path : options.steeringVecPaths) {
++      bank->load(backend, path, geometry.layers, geometry.hiddenSize);
++    }
++    result.steeringBank = std::move(bank);
++  }
+   return result;
+ }
+ 
+diff --git a/runtime/model/ModelFactory.hpp b/runtime/model/ModelFactory.hpp
+index b9710e65..f7162773 100644
+--- a/runtime/model/ModelFactory.hpp
++++ b/runtime/model/ModelFactory.hpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #pragma once
+ 
+ #include "ops/Vision.hpp"
+@@ -31,6 +32,7 @@ class KvBlockCache;
+ class KvHistoryStream;
+ class QwenStateStorage;
+ class SsdReaders;
++class SteeringBank;
+ 
+ using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights,
+                                    Inkling2LoopWeights, MuseGlimmerWeights>;
+@@ -56,6 +58,7 @@ struct ModelLoadOptions final {
+   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+   VerifyRows verifyRows = VerifyRows::Auto;
+   uint32_t lanes = ExecutionLimits::defaultLanes;
++  std::vector<std::string> steeringVecPaths;
+ };
+ 
+ struct LoadedModel final {
+@@ -66,6 +69,9 @@ struct LoadedModel final {
+   DFlashDraftWeights draft;
+   VisionTowerWeights vision;
+   std::string manifestFingerprintSha256;
++  std::shared_ptr<const SteeringBank> steeringBank;
++
++  [[nodiscard]] int32_t findSteeringVector(std::string_view name) const noexcept;
+ 
+   [[nodiscard]] const std::string &name() const noexcept {
+     return descriptor.name;
+diff --git a/runtime/model/Qwen4ExpTarget.cpp b/runtime/model/Qwen4ExpTarget.cpp
+index 15ae95b3..c3022de5 100644
+--- a/runtime/model/Qwen4ExpTarget.cpp
++++ b/runtime/model/Qwen4ExpTarget.cpp
+@@ -1,9 +1,11 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #include "model/Qwen4ExpTarget.hpp"
+ 
+ #include "metal/abi/BlockIndexer.h"
+ #include "model/Qwen4Exp.hpp"
+ #include "model/RuntimeArenas.hpp"
+ #include "model/SparseRowStore.hpp"
++#include "model/SteeringSvec.hpp"
+ #include "ops/AneFfn.hpp"
+ #include "ops/BlockIndexer.hpp"
+ #include "ops/Embedding.hpp"
+@@ -11,6 +13,7 @@
+ #include "ops/NgramEmbedding.hpp"
+ #include "ops/PageStorage.hpp"
+ #include "ops/RowCopy.hpp"
++#include "ops/Steering.hpp"
+ 
+ #include <algorithm>
+ #include <stdexcept>
+@@ -334,6 +337,15 @@ void Qwen4ExpTarget::addPrefillBegin(PrefillStep &step) const {
+ }
+ 
+ bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) const {
++  if (steeringBank_) {
++    for (const QwenTargetPrefillSequence &seq : step.sequences) {
++      for (const auto &op : seq.request.steering.operations()) {
++        if (steeringBank_->layerBuffer(static_cast<uint32_t>(op.vectorId),
++                                       weights_.layout.loop().weightLayer(index), false))
++          return false;
++      }
++    }
++  }
+   if (!step.decode && (!step.ownScratch || index < step.rangeFirst ||
+                        (index + 1 >= step.rangeEnd && step.rangeEnd != applications_.size())))
+     return false;
+@@ -392,6 +404,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
+                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
+       },
+       layer.mixer);
++  addSteering(step, index, true);
+   // The mixer wrote its read rows alone, from row 0 on.
+   addReadGather(step, h.streams, h.streams, geometry_.streamWidth(), geometry_.hyperStreamElement);
+   addReadGather(step, h.weights, h.weights, geometry_.hyperConnections, ops::FloatOutput::Float32);
+@@ -458,6 +471,59 @@ void Qwen4ExpTarget::addLoopProjection(PrefillStep &step, metal::MetalBuffer inp
+ 
+ const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &applications_[index]->ffn; }
+ 
++void Qwen4ExpTarget::addSteering(PrefillStep &step, uint32_t index, bool isAttn) const {
++  if (!steeringBank_ || step.sequences.empty()) return;
++  const SteeringSpec first = step.sequences.front().request.steering;
++  bool anyActive = false;
++  bool allSame = true;
++  for (const QwenTargetPrefillSequence &seq : step.sequences) {
++    if (seq.request.steering.active()) anyActive = true;
++    if (!(seq.request.steering == first)) allSame = false;
++  }
++  if (!anyActive) return;
++
++  const uint32_t layer = weights_.layout.loop().weightLayer(index);
++  const bool steerStreams = !isAttn;
++  const bool fp32 = steerStreams && geometry_.hyperStreamElement == ops::FloatOutput::Float32;
++  const uint32_t streams = steerStreams ? geometry_.hyperConnections : 1u;
++  metal::MetalBuffer target = steerStreams ? step.scratch.streams : step.scratch.branch;
++  const auto resolve = [&](const SteeringSpec &spec) {
++    metal::InlineVector<ops::Steering::Direction, 8> directions;
++    for (const auto &op : spec.operations()) {
++      auto dir = steeringBank_->layerBuffer(static_cast<uint32_t>(op.vectorId), layer, isAttn);
++      if (!dir) continue;
++      if (dir.sizeBytes() != uint64_t{geometry_.hiddenSize} * 2)
++        throw std::invalid_argument("steering vector hidden size does not match model");
++      directions.push_back({std::move(dir), op.projScale, op.addScale});
++    }
++    return directions;
++  };
++  if (allSame) {
++    if (step.outputRows())
++      ops::Steering::addSequence(step.graph, target, resolve(first), step.outputRows() * streams,
++                                 geometry_.hiddenSize, fp32);
++    return;
++  }
++
++  for (size_t i = 0; i < step.sequences.size(); ++i) {
++    const auto &seq = step.sequences[i];
++    const auto directions = resolve(seq.request.steering);
++    if (directions.empty()) continue;
++    if (step.decode) {
++      ops::Steering::addSequence(step.graph, target, directions, step.decode->step.laneCap,
++                                 geometry_.hiddenSize, fp32, ops::Steering::Lane{step.buffers.laneRows, seq.lane, streams});
++    } else if (seq.rows > 0) {
++      // The final attention layer can compact to one output per sequence.
++      const uint32_t begin = step.readRows.empty() ? seq.rowBegin : static_cast<uint32_t>(i);
++      const uint32_t count = step.readRows.empty() ? seq.rows : 1u;
++      auto slice = fp32 ? rowsOf<float>(target, begin * streams, count * streams, geometry_.hiddenSize)
++                        : rowsOf<uint16_t>(target, begin * streams, count * streams, geometry_.hiddenSize);
++      ops::Steering::addSequence(step.graph, std::move(slice), directions, count * streams,
++                                 geometry_.hiddenSize, fp32);
++    }
++  }
++}
++
+ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const {
+   const Qwen4Scratch &h = step.scratch;
+   const auto &ffn = applications_[index]->ffn;
+@@ -477,6 +543,7 @@ void Qwen4ExpTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t index) const
+   if (!defersCombine(step, index))
+     ops::HyperConnection::addCombine(step.graph, h.streams, h.ffnBranch, h.ffnWeights, hyperShape(geometry_),
+                                      step.outputRows());
++  addSteering(step, index, false);
+   // Without draftReadsNextMix the draft reads the mean of the layer's streams.
+   if (geometry_.draftReadsNextMix) return;
+   if (step.decode) {
+diff --git a/runtime/model/Qwen4ExpTarget.hpp b/runtime/model/Qwen4ExpTarget.hpp
+index d863115f..c28341bd 100644
+--- a/runtime/model/Qwen4ExpTarget.hpp
++++ b/runtime/model/Qwen4ExpTarget.hpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #pragma once
+ 
+ // The Qwen4 architecture's target: every block reads a mix of the residual streams and adds its output to each of
+@@ -88,6 +89,7 @@ private:
+                          metal::MetalBuffer auxiliaryIn, const QwenTargetStateCapture &capture) const;
+   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t index) const;
+   void addPrefillExperts(PrefillStep &step, uint32_t index) const;
++  void addSteering(PrefillStep &step, uint32_t index, bool isAttn) const;
+   void addPrefillLayerEnd(PrefillStep &step, uint32_t index) const;
+   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const;
+ 
+diff --git a/runtime/model/QwenTarget.hpp b/runtime/model/QwenTarget.hpp
+index 9a4565ad..c670e0b1 100644
+--- a/runtime/model/QwenTarget.hpp
++++ b/runtime/model/QwenTarget.hpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #pragma once
+ 
+ #include "Model.hpp"
+@@ -23,6 +24,7 @@
+ #include <span>
+ #include <string>
+ #include <type_traits>
++#include <utility>
+ #include <variant>
+ #include <vector>
+ 
+@@ -60,6 +62,7 @@ using QwenMixerWeights = std::variant<QwenGdnWeights, QwenAttentionWeights>;
+ 
+ class ExpertStore;
+ class SparseRowStore;
++class SteeringBank;
+ 
+ // `experts` and `streamedTable` are set where the routed experts or the table stream from their files.
+ struct QwenTargetWeightsBase {
+@@ -209,6 +212,7 @@ struct QwenTargetStateCapture final {
+ struct QwenTargetRequest final {
+   std::span<const uint32_t> tokens;
+   std::function<std::array<uint32_t, 3>(uint64_t)> rotary;
++  SteeringSpec steering{};
+ };
+ 
+ // Chunk rows whose embeddings an image gives in place of its placeholder tokens.
+@@ -242,6 +246,14 @@ struct QwenTargetPrefillSequence final {
+   metal::MetalBuffer auxiliaryIn;
+   metal::MetalBuffer auxiliaryOut;
+   std::span<const QwenTargetImageRows> imageRows;
++
++  // Decode gets its rows from the layout, but still needs each lane's steering.
++  static QwenTargetPrefillSequence forDecode(uint32_t lane, SteeringSpec steering, kv::ChunkedPrefillParams chunk,
++                                             std::span<const metal::MetalBuffer> pages, metal::MetalBuffer index,
++                                             metal::MetalBuffer auxiliary) {
++    return {.lane = lane, .request = {.steering = steering}, .chunk = chunk, .pageTables = pages,
++            .indexTable = std::move(index), .auxiliaryIn = std::move(auxiliary)};
++  }
+ };
+ 
+ struct QwenTargetPrefillBuffers final {
+@@ -459,6 +471,10 @@ public:
+   // For tests: the table rows that a lane's rows of the last step read, in row order.
+   [[nodiscard]] virtual std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const;
+ 
++  void setSteeringBank(std::shared_ptr<const SteeringBank> bank) noexcept {
++    steeringBank_ = std::move(bank);
++  }
++
+ protected:
+   QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
+              const ops::ExecutionPlans &operators);
+@@ -680,6 +696,7 @@ protected:
+   QwenTargetGeometry geometry_;
+   metal::MetalBackend &backend_;
+   const ops::ExecutionPlans &operators_;
++  std::shared_ptr<const SteeringBank> steeringBank_;
+ 
+ private:
+   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,
+diff --git a/runtime/model/Runtime.cpp b/runtime/model/Runtime.cpp
+index d9b8010f..0ecfe8a3 100644
+--- a/runtime/model/Runtime.cpp
++++ b/runtime/model/Runtime.cpp
+@@ -1,3 +1,4 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+ #include "model/Runtime.hpp"
+ #ifdef SPLASH_RUNTIME_INSTRUMENTATION
+ #include "model/RuntimeInstrumentation.hpp"
+@@ -346,6 +347,7 @@ struct Runtime::Impl {
+     ConstraintMode constraint = ConstraintMode::None;
+     // RequestFlag bits.
+     uint32_t flags = 0;
++    SteeringSpec steering{};
+     std::optional<uint32_t> pendingToken;
+     // Its thinking under a budget; none once it ended or without one.
+     std::optional<Thinking> thinking;
+@@ -684,6 +686,7 @@ struct Runtime::Impl {
+                    geometry.target.narrowDraftVocabulary),
+         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
+         limits(limitsWith(aneFfn)) {
++    targetModel->setSteeringBank(value.model.steeringBank);
+     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
+         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
+       throw std::invalid_argument(
+@@ -1705,7 +1708,7 @@ struct Runtime::Impl {
+ 
+   // What the target may read of a request beyond a step's rows.
+   QwenTargetRequest targetRequest(const Request &entry) const {
+-    return {entry.tokens, [this, &entry](uint64_t logical) { return ropePosition(entry, logical); }};
++    return {entry.tokens, [this, &entry](uint64_t logical) { return ropePosition(entry, logical); }, entry.steering};
+   }
+ 
+   // The states captured before a sequence's last row; one at its end takes the state the sequence writes.
+@@ -2670,11 +2673,9 @@ struct Runtime::Impl {
+       currentTapes[lane] = states.current(entry.stateLane).tape;
+       nextTapes[lane] = states.next(entry.stateLane).tape;
+       paths[lane] = states.metadata(entry.stateLane).pendingPath;
+-      sequences[lane] = {.lane = lane,
+-                         .chunk = chunkParams(items[lane].logicalPosition, step.laneCap, items[lane].pageTable),
+-                         .pageTables = tables.pages,
+-                         .indexTable = tables.index,
+-                         .auxiliaryIn = states.current(entry.stateLane).auxiliary};
++      sequences[lane] = QwenTargetPrefillSequence::forDecode(
++          lane, entry.steering, chunkParams(items[lane].logicalPosition, step.laneCap, items[lane].pageTable),
++          tables.pages, tables.index, states.current(entry.stateLane).auxiliary);
+     }
+     QwenTargetDecodeBuffers decode;
+     decode.step = step;
+@@ -3274,6 +3275,7 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
+   entry.sampling = request.sampling;
+   entry.constraint = request.constraint;
+   entry.flags = request.flags;
++  entry.steering = request.steering;
+   entry.thinking = startThinking(request.thinkingBudget, request.flags, request.prompt);
+   entry.scoreTokens.assign(request.scoreTokens.begin(),
+                            request.scoreTokens.end());
+diff --git a/runtime/model/SteeringSvec.cpp b/runtime/model/SteeringSvec.cpp
+new file mode 100644
+index 00000000..9121a189
+--- /dev/null
++++ b/runtime/model/SteeringSvec.cpp
+@@ -0,0 +1,218 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
++#include "model/SteeringSvec.hpp"
++
++#include <CommonCrypto/CommonDigest.h>
++#include <bit>
++#include <cmath>
++#include <cstddef>
++#include <cstring>
++#include <fstream>
++#include <stdexcept>
++
++namespace splash::model {
++namespace {
++
++constexpr char kSvecMagic[8] = {'S', 'V', 'E', 'C', '0', '0', '0', '1'};
++constexpr uint32_t kSvecVersion = 1u;
++constexpr uint32_t kSvecDtypeBf16 = 1u;
++constexpr size_t kSvecNameBytes = 64u;
++
++struct SvecHeader {
++  char magic[8];
++  uint32_t version;
++  uint32_t numLayers;
++  uint32_t hiddenSize;
++  uint32_t rank;
++  uint32_t dtype;
++  uint32_t flags;
++  uint64_t ffnLayerMask;
++  uint64_t attnLayerMask;
++  char name[kSvecNameBytes];
++  uint32_t crc32;
++  uint32_t reserved[3];
++};
++
++static_assert(sizeof(SvecHeader) == 128u, "SvecHeader must be 128 bytes");
++
++uint32_t popcount64(uint64_t x) noexcept {
++  return static_cast<uint32_t>(__builtin_popcountll(x));
++}
++
++uint32_t ieeeCrc32(uint32_t crc, const uint8_t *data, size_t len) noexcept {
++  crc = ~crc;
++  for (size_t i = 0; i < len; ++i) {
++    crc ^= static_cast<uint32_t>(data[i]);
++    for (int b = 0; b < 8; ++b) {
++      const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u));
++      crc = (crc >> 1) ^ (0xEDB88320u & mask);
++    }
++  }
++  return ~crc;
++}
++
++} // namespace
++
++uint32_t SteeringBank::load(metal::MetalBackend &backend,
++                            const std::string &path, uint32_t targetLayers,
++                            uint32_t targetHiddenSize) {
++  if (vectors_.size() >= kSvecMaxVectors) {
++    throw std::runtime_error("too many steering vectors (limit 8)");
++  }
++  std::ifstream in(path, std::ios::binary | std::ios::ate);
++  if (!in.is_open()) {
++    throw std::runtime_error("failed to open steering vector: " + path);
++  }
++  const std::streamoff rawSize = in.tellg();
++  if (rawSize < 0 || static_cast<uint64_t>(rawSize) < sizeof(SvecHeader)) {
++    throw std::runtime_error("truncated steering vector header: " + path);
++  }
++  const uint64_t fileSize = static_cast<uint64_t>(rawSize);
++  in.seekg(0);
++
++  SvecHeader hdr{};
++  if (!in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr))) {
++    throw std::runtime_error("failed to read steering vector header: " + path);
++  }
++  if (std::memcmp(hdr.magic, kSvecMagic, sizeof(kSvecMagic)) != 0 ||
++      hdr.version != kSvecVersion || hdr.dtype != kSvecDtypeBf16) {
++    throw std::runtime_error("unsupported steering vector header: " + path);
++  }
++  if (!hdr.numLayers || hdr.numLayers > kSvecMaxLayers || !hdr.hiddenSize ||
++      hdr.rank != kSvecMaxRank || hdr.hiddenSize != targetHiddenSize || hdr.numLayers > targetLayers) {
++    throw std::runtime_error("invalid steering vector dimensions: " + path);
++  }
++
++  const uint64_t mask = hdr.ffnLayerMask | hdr.attnLayerMask;
++  if (!mask || (hdr.numLayers < 64 && (mask >> hdr.numLayers) != 0)) {
++    throw std::runtime_error("invalid steering vector layer masks: " + path);
++  }
++  const uint64_t ffnCount = popcount64(hdr.ffnLayerMask);
++  const uint64_t attnCount = popcount64(hdr.attnLayerMask);
++  const size_t layerBytes = size_t{hdr.hiddenSize} * sizeof(uint16_t);
++  const uint64_t ffnBytes = ffnCount * layerBytes;
++  const uint64_t attnBytes = attnCount * layerBytes;
++  if (ffnBytes + attnBytes > UINT32_MAX || fileSize != sizeof(SvecHeader) + ffnBytes + attnBytes) {
++    throw std::runtime_error("steering vector byte size mismatch: " + path);
++  }
++
++  std::vector<uint8_t> payload(static_cast<size_t>(ffnBytes + attnBytes));
++  if (!payload.empty() &&
++      !in.read(reinterpret_cast<char *>(payload.data()),
++               static_cast<std::streamsize>(payload.size()))) {
++    throw std::runtime_error("failed to read steering vector payload: " + path);
++  }
++
++  SvecHeader zeroCrc = hdr;
++  zeroCrc.crc32 = 0u;
++  uint32_t crc =
++      ieeeCrc32(0u, reinterpret_cast<const uint8_t *>(&zeroCrc), sizeof(zeroCrc));
++  if (!payload.empty()) {
++    crc = ieeeCrc32(crc, payload.data(), payload.size());
++  }
++  if (crc != hdr.crc32) {
++    throw std::runtime_error("steering vector CRC32 mismatch: " + path);
++  }
++
++  for (size_t i = 0; i < payload.size(); i += 2) {
++    uint16_t bits;
++    std::memcpy(&bits, payload.data() + i, sizeof(bits));
++    if ((bits & 0x7f80u) == 0x7f80u)
++      throw std::runtime_error("non-finite BF16 steering vector value: " + path);
++  }
++
++  SteeringVector vec;
++  size_t nameLen = 0;
++  while (nameLen < kSvecNameBytes && hdr.name[nameLen] != '\0') {
++    ++nameLen;
++  }
++  vec.name.assign(hdr.name, nameLen);
++  if (find(vec.name) >= 0) {
++    throw std::runtime_error("duplicate steering vector name: " + vec.name);
++  }
++  // Hash the format, geometry, masks and actual BF16 bytes, not the name or its CRC.
++  CC_SHA256_CTX hash;
++  CC_SHA256_Init(&hash);
++  CC_SHA256_Update(&hash, &hdr, offsetof(SvecHeader, name));
++  CC_SHA256_Update(&hash, payload.data(), static_cast<CC_LONG>(payload.size()));
++  CC_SHA256_Final(vec.contentDigest.data(), &hash);
++  vec.numLayers = hdr.numLayers;
++  vec.hiddenSize = hdr.hiddenSize;
++  vec.rank = hdr.rank;
++  vec.ffnMask = hdr.ffnLayerMask;
++  vec.attnMask = hdr.attnLayerMask;
++
++  const uint8_t *cursor = payload.data();
++  for (uint32_t l = 0; l < hdr.numLayers; ++l) {
++    if ((hdr.ffnLayerMask & (1ULL << l)) != 0ULL) {
++      metal::MetalBuffer buf = backend.allocateBuffer(
++          layerBytes, metal::BufferStorage::Shared, "steering-ffn");
++      std::memcpy(buf.contents(), cursor, layerBytes);
++      vec.ffnLayers[l] = std::move(buf);
++      cursor += layerBytes;
++    }
++  }
++  for (uint32_t l = 0; l < hdr.numLayers; ++l) {
++    if ((hdr.attnLayerMask & (1ULL << l)) != 0ULL) {
++      metal::MetalBuffer buf = backend.allocateBuffer(
++          layerBytes, metal::BufferStorage::Shared, "steering-attn");
++      std::memcpy(buf.contents(), cursor, layerBytes);
++      vec.attnLayers[l] = std::move(buf);
++      cursor += layerBytes;
++    }
++  }
++
++  const uint32_t id = static_cast<uint32_t>(vectors_.size());
++  vectors_.push_back(std::move(vec));
++  return id;
++}
++
++std::array<uint64_t, 2> SteeringBank::cacheKey(uint32_t vectorId, float projScale,
++                                                float addScale) const {
++  const auto &digest = vectors_.at(vectorId).contentDigest;
++  const auto scaleBits = [](float scale) {
++    if (!std::isfinite(scale)) throw std::invalid_argument("steering scales must be finite");
++    return std::bit_cast<uint32_t>(scale == 0.0F ? 0.0F : scale);
++  };
++  const uint32_t scales[] = {scaleBits(projScale), scaleBits(addScale)};
++  CC_SHA256_CTX hash;
++  CC_SHA256_Init(&hash);
++  CC_SHA256_Update(&hash, digest.data(), digest.size());
++  CC_SHA256_Update(&hash, scales, sizeof(scales));
++  uint8_t bytes[CC_SHA256_DIGEST_LENGTH];
++  CC_SHA256_Final(bytes, &hash);
++  std::array<uint64_t, 2> key;
++  std::memcpy(key.data(), bytes, sizeof(key));
++  return key;
++}
++
++int32_t SteeringBank::find(std::string_view name) const noexcept {
++  for (size_t i = 0; i < vectors_.size(); ++i) {
++    if (vectors_[i].name == name) {
++      return static_cast<int32_t>(i);
++    }
++  }
++  return -1;
++}
++
++metal::MetalBuffer SteeringBank::layerBuffer(uint32_t vectorId, uint32_t layer,
++                                             bool isAttn) const noexcept {
++  if (vectorId >= vectors_.size() || layer >= kSvecMaxLayers) {
++    return {};
++  }
++  const SteeringVector &v = vectors_[vectorId];
++  if (layer >= v.numLayers) {
++    return {};
++  }
++  return isAttn ? v.attnLayers[layer] : v.ffnLayers[layer];
++}
++
++std::vector<std::string> SteeringBank::names() const {
++  std::vector<std::string> out;
++  out.reserve(vectors_.size());
++  for (const auto &v : vectors_) {
++    out.push_back(v.name);
++  }
++  return out;
++}
++
++} // namespace splash::model
+diff --git a/runtime/model/SteeringSvec.hpp b/runtime/model/SteeringSvec.hpp
+new file mode 100644
+index 00000000..2a233306
+--- /dev/null
++++ b/runtime/model/SteeringSvec.hpp
+@@ -0,0 +1,55 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
++#pragma once
++
++#include "metal/MetalBackend.hpp"
++
++#include <array>
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace splash::model {
++
++inline constexpr uint32_t kSvecMaxVectors = 8u;
++inline constexpr uint32_t kSvecMaxLayers = 64u;
++inline constexpr uint32_t kSvecMaxRank = 1u;
++
++struct SteeringVector final {
++  std::string name;
++  uint32_t numLayers = 0;
++  uint32_t hiddenSize = 0;
++  uint32_t rank = 0;
++  uint64_t ffnMask = 0;
++  uint64_t attnMask = 0;
++  std::array<uint8_t, 32> contentDigest{};
++  std::array<metal::MetalBuffer, kSvecMaxLayers> ffnLayers{};
++  std::array<metal::MetalBuffer, kSvecMaxLayers> attnLayers{};
++};
++
++// Loads and validates SVEC0001 binary steering vectors into shared Metal
++// buffers (at most kSvecMaxVectors, 8, per bank).
++class SteeringBank final {
++public:
++  uint32_t load(metal::MetalBackend &backend, const std::string &path,
++                uint32_t targetLayers, uint32_t targetHiddenSize);
++
++  // Stable across restarts, renames and bank ordering.
++  [[nodiscard]] std::array<uint64_t, 2> cacheKey(uint32_t vectorId, float projScale,
++                                                 float addScale) const;
++
++  [[nodiscard]] int32_t find(std::string_view name) const noexcept;
++  [[nodiscard]] bool empty() const noexcept { return vectors_.empty(); }
++  [[nodiscard]] size_t size() const noexcept { return vectors_.size(); }
++
++  [[nodiscard]] metal::MetalBuffer layerBuffer(uint32_t vectorId,
++                                               uint32_t layer,
++                                               bool isAttn) const noexcept;
++
++  [[nodiscard]] std::vector<std::string> names() const;
++
++private:
++  std::vector<SteeringVector> vectors_;
++};
++
++} // namespace splash::model
+diff --git a/runtime/ops/Steering.cpp b/runtime/ops/Steering.cpp
+new file mode 100644
+index 00000000..d07b02a9
+--- /dev/null
++++ b/runtime/ops/Steering.cpp
+@@ -0,0 +1,106 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
++#include "ops/Steering.hpp"
++
++#include "metal/abi/Steering.h"
++#include "ops/BufferExtent.hpp"
++
++#include <stdexcept>
++#include <utility>
++
++namespace splash::ops {
++namespace {
++
++// M5 Pro: small decode grids need more SIMD groups per row; larger
++// prompts already occupy the GPU, so keep their reductions short.
++constexpr uint32_t steeringThreads(uint32_t rows) { return rows <= 64 ? 512u : 128u; }
++
++} // namespace
++
++void Steering::add(metal::CommandGraph &graph, metal::MetalBuffer activations,
++                   metal::MetalBuffer direction, uint32_t rows, uint32_t hidden,
++                   float projScale, float addScale, bool fp32) {
++  if (!rows || !hidden)
++    throw std::invalid_argument("invalid steering dimensions");
++  if (projScale == 0.0f && addScale == 0.0f)
++    return;
++  const uint32_t elemBytes = fp32 ? 4u : 2u;
++  requireBytes(activations, rowBytes(rows, hidden, hidden, elemBytes),
++               "steering activations");
++  requireBytes(direction, uint64_t{hidden} * 2, "steering direction");
++  const SteeringParams params{rows, hidden, projScale, addScale};
++  graph.add(fp32 ? "steer_f32_rows" : "steer_bf16_rows",
++            {std::move(activations), std::move(direction)},
++            params, {rows, 1, 1}, {steeringThreads(rows), 1, 1});
++}
++
++void Steering::addLane(metal::CommandGraph &graph, metal::MetalBuffer activations,
++                       metal::MetalBuffer direction, metal::MetalBuffer laneRows,
++                       uint32_t lane, uint32_t laneCap, uint32_t hidden,
++                       float projScale, float addScale, uint32_t streams,
++                       bool fp32) {
++  if (!laneCap || !hidden || !streams)
++    throw std::invalid_argument("invalid steering lane dimensions");
++  if (projScale == 0.0f && addScale == 0.0f)
++    return;
++  requireBytes(direction, uint64_t{hidden} * 2, "steering direction");
++  requireBytes(laneRows, (uint64_t{lane} + 1) * 8, "steering lane rows");
++  const uint64_t stride = uint64_t{hidden} * (fp32 ? 4u : 2u);
++  const uint64_t capacity = activations.sizeBytes() / stride / streams;
++  if (!capacity || capacity > UINT32_MAX || laneCap > UINT32_MAX / streams)
++    throw std::invalid_argument("invalid steering lane extent");
++  const SteeringLaneParams params{lane, laneCap, hidden, projScale, addScale, streams,
++                                  static_cast<uint32_t>(capacity)};
++  const uint32_t groups = laneCap * streams;
++  graph.add(fp32 ? "steer_f32_lane_rows" : "steer_bf16_lane_rows",
++            {std::move(activations), std::move(direction), std::move(laneRows)},
++            params, {groups, 1, 1}, {steeringThreads(groups), 1, 1});
++}
++
++void Steering::addSequence(metal::CommandGraph &graph, metal::MetalBuffer activations,
++                           std::span<const Direction> directions, uint32_t rows, uint32_t hidden,
++                           bool fp32, std::optional<Lane> lane) {
++  if (directions.size() < 2 || directions.size() > kSteeringDirections || hidden > kSteeringColumns) {
++    for (const auto &op : directions) {
++      if (lane)
++        addLane(graph, activations, op.buffer, lane->layout, lane->index, rows, hidden,
++                op.proj, op.add, lane->streams, fp32);
++      else
++        add(graph, activations, op.buffer, rows, hidden, op.proj, op.add, fp32);
++    }
++    return;
++  }
++  if (!rows || !hidden) throw std::invalid_argument("invalid steering dimensions");
++  SteeringSequenceParams p{};
++  p.hidden = hidden;
++  p.rows = rows;
++  metal::BufferList buffers{activations};
++  for (const auto &op : directions) {
++    if (op.proj == 0 && op.add == 0) continue;
++    requireBytes(op.buffer, uint64_t{hidden} * 2, "steering direction");
++    p.proj[p.count] = op.proj;
++    p.add[p.count++] = op.add;
++    buffers.push_back(op.buffer);
++  }
++  if (!p.count) return;
++  const uint32_t bytes = fp32 ? 4u : 2u;
++  if (lane) {
++    requireBytes(lane->layout, (uint64_t{lane->index} + 1) * 8, "steering lane rows");
++    if (!lane->streams || rows > UINT32_MAX / lane->streams)
++      throw std::invalid_argument("invalid steering lane dimensions");
++    const uint64_t capacity = activations.sizeBytes() / (uint64_t{hidden} * bytes) / lane->streams;
++    if (!capacity || capacity > UINT32_MAX) throw std::invalid_argument("invalid steering lane extent");
++    p.lane = lane->index;
++    p.capacity = static_cast<uint32_t>(capacity);
++    p.streams = lane->streams;
++    p.rows *= p.streams;
++  } else {
++    requireBytes(activations, rowBytes(rows, hidden, hidden, bytes), "steering activations");
++  }
++  // Fixed Metal slots: unused read-only bindings alias the first direction.
++  while (buffers.size() <= kSteeringDirections) buffers.push_back(buffers[1]);
++  buffers.push_back(lane ? lane->layout : buffers[1]);
++  graph.add(fp32 ? "steer_f32_sequence" : "steer_bf16_sequence", std::move(buffers), p,
++            {p.rows, 1, 1}, {steeringThreads(p.rows), 1, 1});
++}
++
++} // namespace splash::ops
+diff --git a/runtime/ops/Steering.hpp b/runtime/ops/Steering.hpp
+new file mode 100644
+index 00000000..38369b3e
+--- /dev/null
++++ b/runtime/ops/Steering.hpp
+@@ -0,0 +1,40 @@
++// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
++#pragma once
++
++#include "metal/CommandGraph.hpp"
++
++#include <cstdint>
++#include <optional>
++#include <span>
++
++namespace splash::ops {
++
++// Applies runtime activation steering (additive and/or orthogonal projection)
++// in place on `rows` bf16 rows of `hidden` values (kernels/shared/steering.metal).
++class Steering final {
++public:
++  struct Direction {
++    metal::MetalBuffer buffer;
++    float proj, add;
++  };
++  struct Lane {
++    metal::MetalBuffer layout;
++    uint32_t index, streams;
++  };
++  // rows is the token cap when lane is present, otherwise the physical row count.
++  static void addSequence(metal::CommandGraph &graph, metal::MetalBuffer activations,
++                          std::span<const Direction> directions, uint32_t rows, uint32_t hidden,
++                          bool fp32, std::optional<Lane> lane = std::nullopt);
++
++  static void add(metal::CommandGraph &graph, metal::MetalBuffer activations,
++                  metal::MetalBuffer direction, uint32_t rows, uint32_t hidden,
++                  float projScale, float addScale, bool fp32 = false);
++
++  static void addLane(metal::CommandGraph &graph, metal::MetalBuffer activations,
++                      metal::MetalBuffer direction, metal::MetalBuffer laneRows,
++                      uint32_t lane, uint32_t laneCap, uint32_t hidden,
++                      float projScale, float addScale, uint32_t streams = 1,
++                      bool fp32 = false);
++};
++
++} // namespace splash::ops
+diff --git a/dev/benchmarks/steering_bench.mm b/dev/benchmarks/steering_bench.mm
+new file mode 100644
+index 00000000..cae7c128
+--- /dev/null
++++ b/dev/benchmarks/steering_bench.mm
+@@ -0,0 +1,137 @@
++// Paired measurements of the production Splash steering paths. No model or server.
++// Arguments: METALLIB EVEN_PAIRS BLOCK. One timed command = 36 ordered stacks.
++#import <Foundation/Foundation.h>
++#include "ops/Steering.hpp"
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <charconv>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <stdexcept>
++#include <string_view>
++#include <vector>
++
++namespace {
++using namespace splash;
++using Clock = std::chrono::steady_clock;
++using ops::Steering;
++constexpr uint32_t kWidth = 2048, kStacks = 36;
++struct Shape {
++  bool fp32;
++  uint32_t rows, count;
++  std::string_view mix;
++};
++
++int number(std::string_view text, int low, int high) {
++  int result = 0;
++  const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), result);
++  if (ec != std::errc{} || end != text.data() + text.size() || result < low || result > high)
++    throw std::invalid_argument("argument outside range");
++  return result;
++}
++
++double us(Clock::time_point a, Clock::time_point b) {
++  return std::chrono::duration<double, std::micro>(b - a).count();
++}
++
++void run(metal::MetalBackend &backend, Shape s, int block, int pairs) {
++  const size_t elements = s.rows * kWidth;
++  const size_t bytes = elements * (s.fp32 ? 4 : 2);
++  auto allocate = [&](size_t n) {
++    return backend.allocateBuffer(n, metal::BufferStorage::Shared, "steer-bench");
++  };
++  auto x = allocate(bytes);
++  std::vector<uint32_t> seed(bytes / 4), reference(bytes / 4);
++  std::mt19937 rng(1701);
++  // Binary fractions exactly representable in both storage types.
++  for (size_t j = 0; j < elements; ++j) {
++    const float value = (int(rng() % 255) - 127) / 128.f;
++    if (s.fp32) seed[j] = std::bit_cast<uint32_t>(value);
++    else seed[j / 2] |= (std::bit_cast<uint32_t>(value) >> 16) << (16 * (j % 2));
++  }
++  std::vector<Steering::Direction> directions;
++  for (unsigned i = 0; i < s.count; ++i) {
++    auto d = allocate(2 * kWidth);
++    auto *data = static_cast<uint16_t *>(d.contents());
++    for (unsigned j = 0; j < kWidth; ++j)
++      data[j] = std::bit_cast<uint32_t>((rng() & 1 ? 1.f : -1.f) / std::sqrt(float(kWidth))) >> 16;
++    const bool proj = s.mix == "project" || (s.mix == "mixed" && i % 2 == 0);
++    directions.push_back({std::move(d), proj ? .25f : 0.f, proj ? 0.f : .125f});
++  }
++  metal::CommandGraph empty;
++  Steering::add(empty, x, directions.front().buffer, s.rows, kWidth, 0, 0, s.fp32);
++  if (!empty.dispatches().empty()) throw std::runtime_error("zero control dispatched");
++  for (int pair = -4; pair < pairs; ++pair) {
++    const bool first = (pair + block) % 2 != 0;
++    for (int position = 0; position < 2; ++position) @autoreleasepool {
++      const bool fused = first != bool(position);
++      const uint32_t stacks = pair == -4 ? 1 : kStacks;
++      const uint32_t commands = stacks * (fused ? 1 : s.count);
++      std::memcpy(x.contents(), seed.data(), bytes);
++      const auto begin = Clock::now();
++      metal::CommandGraph graph(commands);
++      for (unsigned j = 0; j < stacks; ++j) {
++        if (fused) Steering::addSequence(graph, x, directions, s.rows, kWidth, s.fp32);
++        else for (const auto &op : directions)
++          Steering::add(graph, x, op.buffer, s.rows, kWidth, op.proj, op.add, s.fp32);
++      }
++      const auto built = Clock::now();
++      if (graph.dispatches().size() != commands) throw std::runtime_error("bad dispatch count");
++      auto ticket = backend.submitCommandAsync(graph.dispatches());
++      const auto submitted = Clock::now();
++      auto timing = ticket.wait();
++      const auto done = Clock::now();
++      if (!position) std::memcpy(reference.data(), x.contents(), bytes);
++      else if (std::memcmp(reference.data(), x.contents(), bytes))
++        throw std::runtime_error("bitwise disagreement");
++      if (pair < 0) {
++        if (!std::memcmp(seed.data(), x.contents(), bytes)) throw std::runtime_error("no effect");
++        for (auto v : reference) {
++          if ((v & 0x7f800000u) == 0x7f800000u || (!s.fp32 && (v & 0x7f80u) == 0x7f80u))
++            throw std::runtime_error("nonfinite activation");
++        }
++        continue;
++      }
++      if (!(timing.gpuSeconds > 0) || !std::isfinite(timing.gpuSeconds))
++        throw std::runtime_error("GPU timestamps unavailable");
++      std::printf("%d,%d,%d,%s,%u,%s,%u,%s,%u,%u,%.6f,%.6f,%.6f,%.6f,%llu,%ld\n",
++                  block, pair, position, s.fp32 ? "fp32" : "bf16", s.rows, s.mix.data(), s.count,
++                  fused ? "batch" : "seq", stacks, commands, us(begin, built), us(built, submitted),
++                  timing.gpuSeconds * 1e6, us(begin, done),
++                  static_cast<unsigned long long>(backend.memoryStats().allocatedBytes),
++                  static_cast<long>(NSProcessInfo.processInfo.thermalState));
++    }
++  }
++}
++} // namespace
++
++int main(int argc, char **argv) {
++  @autoreleasepool {
++    try {
++      if (argc != 4) throw std::invalid_argument("usage: steering-bench METALLIB EVEN_PAIRS BLOCK");
++      const int pairs = number(argv[2], 2, 1000), block = number(argv[3], 0, 999);
++      if (pairs % 2) throw std::invalid_argument("pairs must be even");
++      metal::MetalBackend backend(argv[1]);
++      std::fprintf(stderr, "%s, %u GPU cores\n", backend.capabilities().deviceName.c_str(),
++                   backend.capabilities().gpuCoreCount);
++      std::vector<Shape> cases;
++      for (bool fp32 : {false, true}) for (unsigned rows : {1u, 16u, 64u, 65u, 512u}) {
++        cases.push_back({fp32, rows, 1, "add"}); // A/A: same kernel via two APIs.
++        for (unsigned n : {2u, 3u, 4u, 8u}) for (auto mix : {"add", "mixed", "project"})
++          cases.push_back({fp32, rows, n, mix});
++      }
++      std::shuffle(cases.begin(), cases.end(), std::mt19937(9001 + block));
++      std::puts("block,pair,pos,dtype,rows,mix,n,arm,stacks,dispatches,build_us,submit_us,gpu_us,wall_us,buffer_bytes,thermal");
++      for (auto s : cases) run(backend, s, block, pairs);
++      return std::fflush(stdout) || std::ferror(stdout) ? 1 : 0;
++    } catch (const std::exception &e) {
++      std::fprintf(stderr, "%s\n", e.what());
++      return 1;
++    }
++  }
++}
+diff --git a/runtime/model/ExpertPrediction.hpp b/runtime/model/ExpertPrediction.hpp
+new file mode 100644
+index 00000000..62d3a2c9
+--- /dev/null
++++ b/runtime/model/ExpertPrediction.hpp
+@@ -0,0 +1,20 @@
++#pragma once
++
++#include "model/SlotIndex.hpp"
++
++#include <cstdint>
++#include <span>
++
++namespace splash::model {
++
++// Decode reads at most one expert ahead. Keep the first on ties, as with the
++// stable descending sort used for prefill, without sorting or allocating.
++[[nodiscard]] inline uint32_t bestMissingExpert(std::span<const uint32_t> order, std::span<const float> sums,
++                                               std::span<const uint32_t> slots) noexcept {
++  uint32_t best = kNoSlot;
++  for (const uint32_t id : order)
++    if (slots[id] == kNoSlot && (best == kNoSlot || sums[id] > sums[best])) best = id;
++  return best;
++}
++
++} // namespace splash::model

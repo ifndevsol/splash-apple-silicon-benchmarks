@@ -1,0 +1,63 @@
+--- a/runtime/metal/MetalBackend.mm
++++ b/runtime/metal/MetalBackend.mm
+@@ -337,6 +337,10 @@
+             "unable to create Metal pipeline " + std::string(name) +
+             ": " + errorDescription(error));
+     }
++    // Steering reductions index 16 partial sums at most, one per SIMD group.
++    // Check once at creation, not on every dispatch in the decode loop.
++    if (name.starts_with("steer_") && result.threadExecutionWidth != 32)
++        throw MetalBackendError("steering requires a 32-wide Metal SIMD group");
+     return result;
+ }
+ 
+--- a/runtime/ops/Steering.cpp
++++ b/runtime/ops/Steering.cpp
+@@ -12,14 +12,20 @@
+ 
+ // M5 Pro: small decode grids need more SIMD groups per row; larger
+ // prompts already occupy the GPU, so keep their reductions short.
+-constexpr uint32_t steeringThreads(uint32_t rows) { return rows <= 64 ? 512u : 128u; }
++constexpr uint32_t kMaxSteeringThreads = 512;
++constexpr uint32_t steeringThreads(uint32_t rows) { return rows <= 64 ? kMaxSteeringThreads : 128u; }
++
++// The scalar Metal loop increments its last column in uint, even on exit.
++constexpr bool validWidth(uint32_t hidden) {
++  return hidden && hidden <= UINT32_MAX - (kMaxSteeringThreads - 1);
++}
+ 
+ } // namespace
+ 
+ void Steering::add(metal::CommandGraph &graph, metal::MetalBuffer activations,
+                    metal::MetalBuffer direction, uint32_t rows, uint32_t hidden,
+                    float projScale, float addScale, bool fp32) {
+-  if (!rows || !hidden)
++  if (!rows || !validWidth(hidden) || uint64_t{rows} * hidden > UINT64_MAX / (fp32 ? 4u : 2u))
+     throw std::invalid_argument("invalid steering dimensions");
+   if (projScale == 0.0f && addScale == 0.0f)
+     return;
+@@ -38,7 +44,7 @@
+                        uint32_t lane, uint32_t laneCap, uint32_t hidden,
+                        float projScale, float addScale, uint32_t streams,
+                        bool fp32) {
+-  if (!laneCap || !hidden || !streams)
++  if (!laneCap || !validWidth(hidden) || !streams)
+     throw std::invalid_argument("invalid steering lane dimensions");
+   if (projScale == 0.0f && addScale == 0.0f)
+     return;
+--- a/dev/benchmarks/steering_bench.mm
++++ b/dev/benchmarks/steering_bench.mm
+@@ -86,9 +86,11 @@
+       const auto submitted = Clock::now();
+       auto timing = ticket.wait();
+       const auto done = Clock::now();
+-      if (!position) std::memcpy(reference.data(), x.contents(), bytes);
++      // Pin the first validated full stack. Rechecking just the two arms
++      // against each other would miss a common drift after warm-up.
++      if (pair <= -3 && !position) std::memcpy(reference.data(), x.contents(), bytes);
+       else if (std::memcmp(reference.data(), x.contents(), bytes))
+-        throw std::runtime_error("bitwise disagreement");
++        throw std::runtime_error("bitwise disagreement with reference stack");
+       if (pair < 0) {
+         if (!std::memcmp(seed.data(), x.contents(), bytes)) throw std::runtime_error("no effect");
+         for (auto v : reference) {

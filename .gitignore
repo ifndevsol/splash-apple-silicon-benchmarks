@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+*.log
+*.jsonl
+*.gguf
+*.safetensors
+*.bin
+*.o
+*.dSYM/
+*.trace/
+/build/
+/examples/read
+/examples/render
+/read
+/render

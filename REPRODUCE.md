@@ -1,6 +1,8 @@
 # Reproduce the steering measurements
 
-Run offline checks first (see [English](STEERING.md) / [Русский](STEERING.ru.md)). Live commands below require an idle compatible Apple Silicon Mac, Xcode and Metal 4. **Never patch a serving checkout.** Use disposable, separate copies of the [Splash Steering](https://github.com/ifndevsol/splash-steering) sources. `STUDY` denotes the absolute path to this benchmark repository. No server, weights or vectors are needed for the kernel experiment.
+English · [Русский](REPRODUCE.ru.md) · [简体中文](REPRODUCE.zh-CN.md) · [Overview](README.md)
+
+Run the [offline checks](STEERING.md) first. Live commands below require an idle compatible Apple Silicon Mac, Xcode and Metal 4. **Never patch a serving checkout.** Use disposable, separate copies of the [Splash Steering](https://github.com/ifndevsol/splash-steering) sources. `STUDY` denotes the absolute path to this benchmark repository. No server, weights or vectors are needed for the kernel experiment.
 
 ## Pin the measured native sources
 

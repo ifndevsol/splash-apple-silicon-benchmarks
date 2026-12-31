@@ -1,6 +1,6 @@
 # Splash on Apple Silicon · M5 Pro
 
-English · [Русский](README.ru.md)
+English · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
 **Separate study:** [Metal steering: old vs new, including full-model results](STEERING.md).
 

@@ -1,6 +1,6 @@
 # Steering on Metal: two different questions
 
-[Русский](STEERING.ru.md) · [Data](data/) · [Splash Steering](https://github.com/ifndevsol/splash-steering)
+English · [Русский](STEERING.ru.md) · [简体中文](STEERING.zh-CN.md) · [README](README.md) · [Reproduction](REPRODUCE.md) · [Data](data/) · [Splash Steering](https://github.com/ifndevsol/splash-steering)
 
 **A faster steering kernel is not a faster model by the same percentage.** On this M5 Pro, private per-thread storage fixed the median GPU regressions of the original fused path. On the full model the paired change in decode throughput with two additive directions was below 0.3% on both workloads, with some slower pairs. These are local results, not a throughput guarantee.
 
